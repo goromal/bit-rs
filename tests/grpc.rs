@@ -26,6 +26,7 @@ async fn grpc_and_cli_round_trip() {
                 rate_hz: None,
                 timeout_ms: 1000,
                 exclusive: false,
+                fail_after: 1,
                 config: serde_json::json!({}),
             }],
         },

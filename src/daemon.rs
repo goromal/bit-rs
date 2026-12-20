@@ -31,6 +31,8 @@ const REGRESSION_SLOTS: u32 = 1 << 16;
 struct Entry {
     config: CheckConfig,
     status: Check,
+    /// Consecutive scheduled runs that did not pass.
+    misses: u32,
 }
 fn now() -> i64 {
     SystemTime::now()
@@ -58,7 +60,14 @@ impl Service {
                             timeout_ms: c.timeout_ms,
                             ..Default::default()
                         };
-                        (c.name.clone(), Entry { config: c, status })
+                        (
+                            c.name.clone(),
+                            Entry {
+                                config: c,
+                                status,
+                                misses: 0,
+                            },
+                        )
                     })
                     .collect(),
             )),
@@ -78,7 +87,7 @@ impl Service {
                     loop {
                         tokio::select! {
                             _ = stop.changed() => break,
-                            _ = timer.tick() => { let _ = service.launch(vec![name.clone()]).await; }
+                            _ = timer.tick() => { let _ = service.start(vec![name.clone()], true).await; }
                         }
                     }
                 });
@@ -120,6 +129,12 @@ impl Service {
     }
     #[allow(clippy::result_large_err)] // Preserve the same error type as the gRPC API.
     pub async fn launch(&self, names: Vec<String>) -> Result<Vec<Check>, Status> {
+        self.start(names, false).await
+    }
+    /// A scheduled run's failure is held back until `fail_after` scheduled
+    /// runs in a row have missed; an explicit run always reports its result.
+    #[allow(clippy::result_large_err)]
+    async fn start(&self, names: Vec<String>, scheduled: bool) -> Result<Vec<Check>, Status> {
         let mut entries = self.entries.lock().await;
         if *self.shutdown.borrow() {
             return Err(Status::unavailable("daemon is stopping"));
@@ -166,14 +181,26 @@ impl Service {
                     Some(_permit) => execute(&config, service.shutdown.clone()).await,
                     None => (State::Failed, "daemon stopped".into()),
                 };
-                println!("check={} state={state:?} {detail}", config.name);
                 let mut entries = service.entries.lock().await;
                 let entry = entries.get_mut(&config.name).unwrap();
+                entry.misses = if state == State::Passed {
+                    0
+                } else {
+                    entry.misses.saturating_add(1)
+                };
+                entry.status.running = false;
+                entry.status.progress.clear();
+                if scheduled && state != State::Passed && entry.misses < config.fail_after {
+                    println!(
+                        "check={} state={state:?} {detail} (miss {} of {} tolerated)",
+                        config.name, entry.misses, config.fail_after
+                    );
+                    return;
+                }
+                println!("check={} state={state:?} {detail}", config.name);
                 entry.status.state = state as i32;
                 entry.status.detail = detail;
                 entry.status.finished_unix_ms = now();
-                entry.status.running = false;
-                entry.status.progress.clear();
             });
         }
         Ok(started)

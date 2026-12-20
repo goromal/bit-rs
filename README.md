@@ -54,6 +54,11 @@ requested after it wait for it, in request order. A waiting check reports
 when it is admitted. Health checks are lightweight by contract and keep their
 schedule regardless.
 
+A health check may set `"fail_after": N` (default 1) to ride out transient
+misses: a scheduled run that does not pass keeps the previous result visible
+(the journal logs `miss k of N tolerated`) until N scheduled runs in a row have
+missed. An explicit `bitctl run` always reports its own result.
+
 Plugin ABI v2 is executable + stdin JSON + stdout logs + exit status. All
 plugins implement `plugin::BitCheck`, including `remediation()`: invoked with
 `--remediation` and the same stdin JSON, a plugin prints plain-text
@@ -75,9 +80,13 @@ Initial plugins:
 * `avahi`: checks the system service, fails when Avahi serves this machine
   under a name other than the configured `.local` `hostname` (a name conflict
   renames it to `<name>-2.local` etc., so mDNS peers such as Nexus list it
-  twice), and resolves `hostname` through Avahi. This establishes local
+  twice), fails when the daemon's resident memory exceeds `max_rss_mb`
+  (default 24; a long-running avahi-daemon has been seen to bloat to 50+ MB
+  and stall every request), and resolves `hostname` through Avahi (two
+  attempts of 1.5 s, since a resolve can queue behind a burst of browsing). This establishes local
   responder health, not reachability from every other LAN host. `systemctl`,
-  `busctl`, and `avahi_resolve_host_name` override the commands used.
+  `busctl`, `avahi_resolve_host_name`, and `proc_dir` override the commands and
+  `/proc` used.
 * `cozy_imgedit2`: requires `url`, `token_file`, and `png_command` (the
   anixpkgs `png` tool); `max_seconds` defaults to 900. Requires an idle Cozy
   queue, generates a random `width`×`height` (default 512×512) PNG with

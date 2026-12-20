@@ -664,9 +664,11 @@ async fn nvidia_power_flags_capped_gpus() {
 async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
     let get_fqdn =
         "--system call org.freedesktop.Avahi / org.freedesktop.Avahi.Server GetHostNameFqdn";
+    let healthy = "VmRSS:\t    3956 kB\n";
     let cases = [
         (
             "exit 0",
+            healthy,
             "echo 's \"box.local\"'",
             "exit 0",
             true,
@@ -674,6 +676,7 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 0",
+            healthy,
             "echo 's \"BOX.local\"'",
             "exit 0",
             true,
@@ -681,6 +684,7 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 3",
+            healthy,
             "exit 0",
             "exit 0",
             false,
@@ -688,6 +692,23 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 0",
+            "VmRSS:\t   52832 kB\n",
+            "echo 's \"box.local\"'",
+            "exit 0",
+            false,
+            "avahi-daemon uses 51 MB of memory (limit 24 MB)",
+        ),
+        (
+            "exit 0",
+            "Name:\tavahi-daemon\n",
+            "echo 's \"box.local\"'",
+            "exit 0",
+            false,
+            "no VmRSS",
+        ),
+        (
+            "exit 0",
+            healthy,
             "echo 's \"box-3.local\"'",
             "exit 0",
             false,
@@ -695,6 +716,7 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 0",
+            healthy,
             "echo 'no bus' >&2; exit 1",
             "exit 0",
             false,
@@ -702,6 +724,7 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 0",
+            healthy,
             "echo nonsense",
             "exit 0",
             false,
@@ -709,27 +732,42 @@ async fn avahi_flags_inactive_daemon_renamed_host_and_unresolvable_name() {
         ),
         (
             "exit 0",
+            healthy,
             "echo 's \"box.local\"'",
             "exit 2",
             false,
             "could not resolve box.local",
         ),
+        (
+            "exit 0",
+            healthy,
+            "echo 's \"box.local\"'",
+            "exec sleep 5",
+            false,
+            "did not resolve box.local within 2 attempts of 1500 ms",
+        ),
     ];
-    for (systemctl, busctl, resolve, pass, message) in cases {
+    for (active, status, busctl, resolve, pass, message) in cases {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("proc/42")).unwrap();
+        std::fs::write(dir.path().join("proc/42/status"), status).unwrap();
         let config = json!({
             "hostname": "box.local",
-            "systemctl": script(dir.path(), "systemctl",
-                &format!("[ \"$*\" = 'is-active --quiet avahi-daemon.service' ] || exit 9\n{systemctl}")),
+            "systemctl": script(dir.path(), "systemctl", &format!(
+                "case \"$*\" in\n\
+                 'is-active --quiet avahi-daemon.service') {active} ;;\n\
+                 'show --property=MainPID --value avahi-daemon.service') echo 42 ;;\n\
+                 *) exit 9 ;;\nesac")),
             "busctl": script(dir.path(), "busctl",
                 &format!("[ \"$*\" = '{get_fqdn}' ] || exit 9\n{busctl}")),
             "avahi_resolve_host_name": script(dir.path(), "resolve",
                 &format!("[ \"$*\" = '-4 box.local' ] || exit 9\n{resolve}")),
+            "proc_dir": dir.path().join("proc"),
         });
         let output = plugin(env!("CARGO_BIN_EXE_bit-check-avahi"), config).await;
         let text = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.success(), pass, "{busctl}: {text}");
-        assert!(text.contains(message), "{busctl}: {text}");
+        assert_eq!(output.status.success(), pass, "{message}: {text}");
+        assert!(text.contains(message), "{message}: {text}");
     }
     for config in [
         json!({"hostname":"box"}),

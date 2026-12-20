@@ -26,8 +26,15 @@ pub struct CheckConfig {
     /// Regression only: run alone, never alongside another regression check.
     #[serde(default)]
     pub exclusive: bool,
+    /// Health only: consecutive scheduled misses before the check reports
+    /// failure; until then it keeps showing its last result.
+    #[serde(default = "one")]
+    pub fail_after: u32,
     #[serde(default = "empty_object")]
     pub config: serde_json::Value,
+}
+fn one() -> u32 {
+    1
 }
 fn empty_object() -> serde_json::Value {
     serde_json::json!({})
@@ -65,6 +72,12 @@ impl Config {
             }
             if c.exclusive && c.kind != Kind::Regression {
                 bail!("{}: only regression checks can be exclusive", c.name);
+            }
+            if c.fail_after == 0 || (c.fail_after > 1 && c.kind != Kind::Health) {
+                bail!(
+                    "{}: fail_after must be 1, or more for a health check",
+                    c.name
+                );
             }
             if !c.config.is_object() {
                 bail!("{}: config must be an object", c.name);

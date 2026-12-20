@@ -17,6 +17,7 @@ fn check(dir: &std::path::Path, name: &str, body: &str, timeout_ms: u64) -> Chec
         rate_hz: None,
         timeout_ms,
         exclusive: false,
+        fail_after: 1,
         config: serde_json::json!({}),
     }
 }
@@ -230,6 +231,68 @@ async fn health_schedule_never_overlaps_and_regressions_stay_idle() {
     assert!(service.launch(vec![]).await.is_err());
 }
 #[tokio::test]
+async fn scheduled_misses_report_only_after_fail_after_in_a_row() {
+    let dir = tempfile::tempdir().unwrap();
+    // Runs 1 and 3 pass; 2, 4, 5, ... fail.
+    let count = dir.path().join("count");
+    let body = format!(
+        "n=$(( $(cat '{0}' 2>/dev/null || echo 0) + 1 )); echo $n > '{0}'; \
+         [ $n -eq 1 ] || [ $n -eq 3 ]",
+        count.display()
+    );
+    let mut health = check(dir.path(), "flaky", &body, 1000);
+    health.kind = Kind::Health;
+    health.rate_hz = Some(10.0);
+    health.fail_after = 2;
+    let (stop, rx) = watch::channel(false);
+    let service = Service::new(
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            checks: vec![health],
+        },
+        rx,
+    );
+    service.start_health().await;
+    // The state each finished run left visible, by run ID.
+    let mut seen = std::collections::BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !seen.contains_key(&5) {
+            let c = service.snapshot().await.pop().unwrap();
+            if !c.running && c.run_id > 0 {
+                seen.insert(c.run_id, c.state);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(true).unwrap();
+    settled(&service).await;
+    let passed = State::Passed as i32;
+    assert_eq!(
+        (seen[&1], seen[&2], seen[&3], seen[&4], seen[&5]),
+        (passed, passed, passed, passed, State::Failed as i32)
+    );
+    // An explicit run reports its own result immediately.
+    let (_stop, rx) = watch::channel(false);
+    let mut health = check(dir.path(), "broken", "exit 1", 1000);
+    health.kind = Kind::Health;
+    health.rate_hz = Some(0.001);
+    health.fail_after = 5;
+    let service = Service::new(
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            checks: vec![health],
+        },
+        rx,
+    );
+    service.launch(vec!["broken".into()]).await.unwrap();
+    assert_eq!(
+        settled(&service).await.pop().unwrap().state,
+        State::Failed as i32
+    );
+}
+#[tokio::test]
 async fn shutdown_and_timeout_kill_helpers() {
     for shutdown in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -283,6 +346,18 @@ fn reject_invalid_configuration() {
         "health checks cannot be exclusive"
     );
     config.checks[0].exclusive = false;
+    config.checks[0].fail_after = 0;
+    assert!(config.validate().is_err());
+    config.checks[0].fail_after = 3;
+    config.validate().unwrap();
+    config.checks[0].kind = Kind::Regression;
+    config.checks[0].rate_hz = None;
+    assert!(
+        config.validate().is_err(),
+        "regressions cannot tolerate misses"
+    );
+    config.checks[0].fail_after = 1;
+    config.validate().unwrap();
     config.checks.push(config.checks[0].clone());
     assert!(config.validate().is_err());
 }

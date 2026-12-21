@@ -73,3 +73,9 @@ path = "src/bin/agent_sessions.rs"
 [[bin]]
 name = "bit-check-memory"
 path = "src/bin/memory.rs"
+[[bin]]
+name = "bit-check-backup-freshness"
+path = "src/bin/backup_freshness.rs"
+[[bin]]
+name = "bit-check-cloud-quota"
+path = "src/bin/cloud_quota.rs"

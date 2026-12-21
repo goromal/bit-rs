@@ -1066,6 +1066,17 @@ async fn every_plugin_gives_config_aware_remediation_without_checking() {
                    "seeds":["/home/u/data/.ssh/known_hosts"]}),
             "cat /home/u/data/.ssh/known_hosts >> /home/u/.ssh/known_hosts",
         ),
+        (
+            env!("CARGO_BIN_EXE_bit-check-backup-freshness"),
+            json!({"history_file":"/state/history.jsonl","targets":[{"dir":"wiki"}],
+                   "max_age_hours":12}),
+            "more than 12h without a successful transfer",
+        ),
+        (
+            env!("CARGO_BIN_EXE_bit-check-cloud-quota"),
+            json!({"files":["/state/about-box.json"],"max_used_percent":85}),
+            "above 85% of its quota",
+        ),
     ];
     for (binary, config, expected) in cases {
         let text = remediation(binary, config).await;
@@ -1074,4 +1085,179 @@ async fn every_plugin_gives_config_aware_remediation_without_checking() {
     }
     assert!(mock.requests.lock().unwrap().is_empty());
     server.abort();
+}
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+#[tokio::test]
+async fn backup_freshness_needs_a_recent_success_per_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = dir.path().join("history.jsonl");
+    let now = now_s();
+    let line = |ago_h: u64, dir: &str, subdir: &str, ok: bool| {
+        format!(
+            "{{\"ts\":{},\"op\":\"override\",\"dir\":\"{dir}\",\"subdir\":\"{subdir}\",\"ok\":{ok},\"host\":\"ats\"}}\n",
+            now - ago_h * 3600
+        )
+    };
+    std::fs::write(
+        &history,
+        [
+            line(2, "wiki", "", true),
+            line(300, "data", "folio", true),
+            line(200, "data", "folio", false),
+            line(20, "data", "folio", false),
+            "{\"ts\":1}{\"garbage\"\n".to_string(),
+            line(1, "data", "gmail", false),
+            line(30, "data", "tester", true),
+            line(1, "data", "tester", false),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_bit-check-backup-freshness");
+    let cases = [
+        (
+            json!([{"dir":"wiki"}, {"dir":"data","subdir":"tester"}]),
+            true,
+            "2 backups fresh",
+        ),
+        (
+            json!([{"dir":"wiki"}, {"dir":"data","subdir":"folio"}]),
+            false,
+            "data/folio last succeeded 12.5 days ago (2 failures since)",
+        ),
+        (
+            json!([{"dir":"data","subdir":"gmail"}]),
+            false,
+            "data/gmail has no recorded success (1 failures)",
+        ),
+        (
+            json!([{"dir":"configs"}]),
+            false,
+            "configs has no recorded success",
+        ),
+    ];
+    for (targets, pass, message) in cases {
+        let config = json!({"history_file": history, "targets": targets});
+        let output = plugin(binary, config).await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), pass, "{targets}: {text}");
+        assert!(text.contains(message), "{targets}: {text}");
+        assert!(
+            text.contains("skipped 1 unparsable history lines"),
+            "{text}"
+        );
+    }
+    let output = plugin(
+        binary,
+        json!({"history_file": history, "targets": [{"dir":"data","subdir":"tester"}], "max_age_hours": 24}),
+    )
+    .await;
+    assert!(!output.status.success());
+    let missing = json!({"history_file": dir.path().join("nope"), "targets": [{"dir":"wiki"}]});
+    for config in [
+        missing,
+        json!({"history_file": history, "targets": []}),
+        json!({"history_file": history, "targets": [{"dir":"wiki"}], "max_age_hours": 0}),
+        json!({"history_file": history, "targets": [{"dir":"wiki","bogus":1}]}),
+        json!({"history_file": history}),
+    ] {
+        let output = plugin(binary, config.clone()).await;
+        assert!(!output.status.success(), "{config}");
+    }
+}
+#[tokio::test]
+async fn cloud_quota_fails_when_full_or_unreported() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_s();
+    let write = |name: &str, ago_h: u64, about: Value| {
+        let path = dir.path().join(name);
+        let remote = name.trim_end_matches(".json");
+        std::fs::write(
+            &path,
+            json!({"ts": now - ago_h * 3600, "remote": remote, "about": about}).to_string(),
+        )
+        .unwrap();
+        path
+    };
+    let gib = 1024.0 * 1024.0 * 1024.0;
+    let ok = write(
+        "drive.json",
+        1,
+        json!({"total": 100.0 * gib, "used": 40.0 * gib, "free": 60.0 * gib}),
+    );
+    let full = write(
+        "box.json",
+        1,
+        json!({"total": 10.0 * gib, "used": 10.26 * gib, "free": 0}),
+    );
+    let stale = write(
+        "dropbox.json",
+        100,
+        json!({"total": 2.0 * gib, "used": 0.1 * gib}),
+    );
+    let unlimited = write("s3.json", 1, json!({"used": 5.0 * gib}));
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    let binary = env!("CARGO_BIN_EXE_bit-check-cloud-quota");
+    let cases = [
+        (
+            json!([ok, unlimited]),
+            json!({}),
+            true,
+            "drive: 40.00 of 100.00 GiB used (40%)",
+        ),
+        (
+            json!([ok]),
+            json!({"max_used_percent": 30}),
+            false,
+            "drive: 40.00 of 100.00 GiB used (40%)",
+        ),
+        (
+            json!([ok, full]),
+            json!({}),
+            false,
+            "box: 10.26 of 10.00 GiB used (103%)",
+        ),
+        (
+            json!([stale]),
+            json!({}),
+            false,
+            "dropbox: usage last reported 4.2 days ago",
+        ),
+        (
+            json!([stale]),
+            json!({"max_age_hours": 200}),
+            true,
+            "dropbox: 0.10 of 2.00 GiB used (5%)",
+        ),
+        (json!([bad]), json!({}), false, "unreadable usage file"),
+        (
+            json!([dir.path().join("nope.json")]),
+            json!({}),
+            false,
+            "nope.json",
+        ),
+    ];
+    for (files, extra, pass, message) in cases {
+        let mut config = extra.clone();
+        config["files"] = files.clone();
+        let output = plugin(binary, config).await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), pass, "{files} {extra}: {text}");
+        assert!(text.contains(message), "{files} {extra}: {text}");
+    }
+    for config in [
+        json!({"files": []}),
+        json!({"files": [ok], "max_used_percent": 0}),
+        json!({"files": [ok], "max_used_percent": 101}),
+        json!({"files": [ok], "bogus": true}),
+    ] {
+        let output = plugin(binary, config.clone()).await;
+        assert!(!output.status.success(), "{config}");
+    }
 }

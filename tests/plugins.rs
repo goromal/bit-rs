@@ -1077,6 +1077,11 @@ async fn every_plugin_gives_config_aware_remediation_without_checking() {
             json!({"files":["/state/about-box.json"],"max_used_percent":85}),
             "above 85% of its quota",
         ),
+        (
+            env!("CARGO_BIN_EXE_bit-check-restore-drill"),
+            json!({"rcrsync":"/bin/rcrsync","targets":[{"dir":"data","subdir":"tester","sqlite":["tester.db"]}]}),
+            "data/tester",
+        ),
     ];
     for (binary, config, expected) in cases {
         let text = remediation(binary, config).await;
@@ -1097,12 +1102,14 @@ async fn backup_freshness_needs_a_recent_success_per_target() {
     let dir = tempfile::tempdir().unwrap();
     let history = dir.path().join("history.jsonl");
     let now = now_s();
-    let line = |ago_h: u64, dir: &str, subdir: &str, ok: bool| {
+    let op_line = |op: &str, ago_h: u64, dir: &str, subdir: &str, ok: bool| {
         format!(
-            "{{\"ts\":{},\"op\":\"override\",\"dir\":\"{dir}\",\"subdir\":\"{subdir}\",\"ok\":{ok},\"host\":\"ats\"}}\n",
+            "{{\"ts\":{},\"op\":\"{op}\",\"dir\":\"{dir}\",\"subdir\":\"{subdir}\",\"ok\":{ok},\"host\":\"ats\"}}\n",
             now - ago_h * 3600
         )
     };
+    let line =
+        |ago_h: u64, dir: &str, subdir: &str, ok: bool| op_line("override", ago_h, dir, subdir, ok);
     std::fs::write(
         &history,
         [
@@ -1114,6 +1121,18 @@ async fn backup_freshness_needs_a_recent_success_per_target() {
             line(1, "data", "gmail", false),
             line(30, "data", "tester", true),
             line(1, "data", "tester", false),
+            // Downloads are not backups.
+            op_line("copy", 1, "data", "vikunja", true),
+            op_line("init", 1, "data", "vikunja", true),
+            // A recent restore gives a grace period until the first backup.
+            op_line("restore", 3, "data", "navidrome", true),
+            line(100, "data", "disciple", true),
+            op_line("restore", 2, "data", "disciple", true),
+            op_line("restore", 50, "data", "la-quiz-web", true),
+            op_line("restore", 1, "data", "budgets", false),
+            // A restore older than the last backup gives no grace.
+            op_line("restore", 60, "data", "folio2", true),
+            line(59, "data", "folio2", true),
         ]
         .concat(),
     )
@@ -1140,6 +1159,31 @@ async fn backup_freshness_needs_a_recent_success_per_target() {
             false,
             "configs has no recorded success",
         ),
+        (
+            json!([{"dir":"data","subdir":"vikunja"}]),
+            false,
+            "data/vikunja has no recorded success",
+        ),
+        (
+            json!([{"dir":"data","subdir":"navidrome"}, {"dir":"data","subdir":"disciple"}]),
+            true,
+            "data/disciple: restored 2.0h ago; awaiting its first backup",
+        ),
+        (
+            json!([{"dir":"data","subdir":"la-quiz-web"}]),
+            false,
+            "data/la-quiz-web has no recorded success",
+        ),
+        (
+            json!([{"dir":"data","subdir":"budgets"}]),
+            false,
+            "data/budgets has no recorded success",
+        ),
+        (
+            json!([{"dir":"data","subdir":"folio2"}]),
+            false,
+            "data/folio2 last succeeded 2.5 days ago",
+        ),
     ];
     for (targets, pass, message) in cases {
         let config = json!({"history_file": history, "targets": targets});
@@ -1158,6 +1202,16 @@ async fn backup_freshness_needs_a_recent_success_per_target() {
     )
     .await;
     assert!(!output.status.success());
+    let output = plugin(
+        binary,
+        json!({"history_file": history, "targets": [{"dir":"data","subdir":"vikunja"}], "ops": ["copy"]}),
+    )
+    .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     let missing = json!({"history_file": dir.path().join("nope"), "targets": [{"dir":"wiki"}]});
     for config in [
         missing,
@@ -1165,6 +1219,7 @@ async fn backup_freshness_needs_a_recent_success_per_target() {
         json!({"history_file": history, "targets": [{"dir":"wiki"}], "max_age_hours": 0}),
         json!({"history_file": history, "targets": [{"dir":"wiki","bogus":1}]}),
         json!({"history_file": history}),
+        json!({"history_file": history, "targets": [{"dir":"wiki"}], "ops": []}),
     ] {
         let output = plugin(binary, config.clone()).await;
         assert!(!output.status.success(), "{config}");
@@ -1258,6 +1313,109 @@ async fn cloud_quota_fails_when_full_or_unreported() {
         json!({"files": [ok], "bogus": true}),
     ] {
         let output = plugin(binary, config.clone()).await;
+        assert!(!output.status.success(), "{config}");
+    }
+}
+
+/// Copies the files that a `+ /path` filter rule names from `cloud/<dir>/<subdir>`.
+fn fake_rcrsync(dir: &std::path::Path, cloud: &std::path::Path) -> std::path::PathBuf {
+    script(
+        dir,
+        "rcrsync",
+        &format!(
+            "[ \"$1 $2 $4 $6\" = '--no-history --filter-from --local-dir restore' ] || exit 9\n\
+             filter=$3 root=$5 src={}/$7/$8\n\
+             [ -d \"$src\" ] || exit 3\n\
+             mkdir -p \"$root\"\n\
+             sed -n 's|^+ /||p' \"$filter\" | while read -r f; do\n\
+               [ -f \"$src/$f\" ] || continue\n\
+               mkdir -p \"$root/$(dirname \"$f\")\" && cp \"$src/$f\" \"$root/$f\"\n\
+             done",
+            cloud.display()
+        ),
+    )
+}
+#[tokio::test]
+async fn restore_drill_restores_and_checks_every_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let cloud = dir.path().join("cloud");
+    let put = |path: &str, body: &str| {
+        let path = cloud.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    // The live copy was torn mid-write; the snapshot beside it is good.
+    put("data/tester/tester.db", "torn");
+    put("data/tester/.anix-state/snapshots/tester.db", "good");
+    put("data/tester/big.bin", "not downloaded");
+    put("data/vikunja/vikunja.db", "good");
+    put("data/corrupt/x.db", "torn");
+    put("data/partial/a.db", "good");
+    let rcrsync = fake_rcrsync(dir.path(), &cloud);
+    let sqlite3 = script(
+        dir.path(),
+        "sqlite3",
+        "[ \"$1 $3\" = '-readonly PRAGMA integrity_check;' ] || exit 9\n\
+         if [ \"$(cat \"$2\")\" = good ]; then echo ok; else echo '*** page 2 corrupt'; fi",
+    );
+    let target = |subdir: &str, dbs: &[&str]| json!({"dir":"data","subdir":subdir,"sqlite":dbs});
+    let cases = [
+        (
+            json!([
+                target("tester", &["tester.db"]),
+                target("vikunja", &["vikunja.db"])
+            ]),
+            true,
+            "2 restores verified",
+        ),
+        (
+            json!([
+                target("corrupt", &["x.db"]),
+                target("vikunja", &["vikunja.db"])
+            ]),
+            false,
+            "data/corrupt: x.db failed integrity_check: *** page 2 corrupt",
+        ),
+        (
+            json!([target("gone", &["a.db"])]),
+            false,
+            "data/gone: nothing in the cloud",
+        ),
+        (
+            json!([target("partial", &["a.db", "b.db"])]),
+            false,
+            "data/partial: b.db missing from the backup",
+        ),
+    ];
+    for (targets, pass, message) in cases {
+        let output = plugin(
+            env!("CARGO_BIN_EXE_bit-check-restore-drill"),
+            json!({"rcrsync":rcrsync,"sqlite3":sqlite3,"work_dir":dir.path(),"targets":targets}),
+        )
+        .await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.success(), pass, "{targets}: {text}");
+        assert!(text.contains(message), "{targets}: {text}");
+    }
+    // Scratch directories are removed.
+    let left: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with(".tmp"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    for config in [
+        json!({"rcrsync":rcrsync,"targets":[]}),
+        json!({"rcrsync":rcrsync,"targets":[target("tester", &[])]}),
+        json!({"rcrsync":rcrsync,"targets":[target("tester", &["tester.db"])],"bogus":1}),
+        json!({"targets":[target("tester", &["tester.db"])]}),
+        json!({"rcrsync":dir.path().join("absent"),"targets":[target("tester", &["tester.db"])]}),
+    ] {
+        let output = plugin(
+            env!("CARGO_BIN_EXE_bit-check-restore-drill"),
+            config.clone(),
+        )
+        .await;
         assert!(!output.status.success(), "{config}");
     }
 }

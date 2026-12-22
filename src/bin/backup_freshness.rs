@@ -10,6 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// `max_age_hours`, judged from rcrsync's history file (one JSON object per
 /// attempted transfer). Scheduled backups report success to systemd however
 /// the transfer ends, so this is where a failing backup becomes visible.
+///
+/// Only uploads (`ops`) count as backups. A successful `restore` newer than the
+/// last backup starts a grace period of `max_age_hours`, so a machine whose
+/// app data was just restored is not flagged before its first scheduled run.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BackupFreshness {
@@ -17,6 +21,9 @@ struct BackupFreshness {
     #[serde(default = "max_age_hours")]
     max_age_hours: f64,
     targets: Vec<Target>,
+    /// rcrsync operations that count as a backup.
+    #[serde(default = "backup_ops")]
+    ops: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +37,10 @@ struct Target {
 fn max_age_hours() -> f64 {
     36.0
 }
+fn backup_ops() -> Vec<String> {
+    ["override", "mirror", "sync"].map(String::from).to_vec()
+}
+const RESTORE_OP: &str = "restore";
 
 impl Target {
     fn label(&self) -> String {
@@ -45,11 +56,13 @@ impl Target {
 struct Seen {
     last_ok: Option<u64>,
     failures_since: u32,
+    last_restore: Option<u64>,
 }
 
-/// Latest success per (dir, subdir) and the failures recorded after it.
+/// Latest backup success per (dir, subdir), the backup failures recorded after
+/// it, and the latest successful restore. Other operations are ignored.
 /// Unparsable lines (e.g. interleaved concurrent appends) are skipped.
-fn scan(history: &str) -> (HashMap<(String, String), Seen>, usize) {
+fn scan(history: &str, ops: &[String]) -> (HashMap<(String, String), Seen>, usize) {
     let mut seen: HashMap<(String, String), Seen> = HashMap::new();
     let mut skipped = 0;
     for line in history.lines().filter(|l| !l.trim().is_empty()) {
@@ -63,7 +76,18 @@ fn scan(history: &str) -> (HashMap<(String, String), Seen>, usize) {
             skipped += 1;
             continue;
         };
+        let op = v["op"].as_str().unwrap_or("");
         let subdir = v["subdir"].as_str().unwrap_or("").to_string();
+        if op == RESTORE_OP {
+            if ok {
+                let entry = seen.entry((dir.to_string(), subdir)).or_default();
+                entry.last_restore = entry.last_restore.max(Some(ts));
+            }
+            continue;
+        }
+        if !ops.iter().any(|o| o == op) {
+            continue;
+        }
         let entry = seen.entry((dir.to_string(), subdir)).or_default();
         if ok {
             if entry.last_ok.is_none_or(|t| ts >= t) {
@@ -86,6 +110,8 @@ impl BitCheck for BackupFreshness {
              - Rerun one by hand with rclone's output: `rcrsync -v override <dir> [subdir]`.\n\
              - Full remote (storage_limit_exceeded): `rclone about box:`; see the cloud_quota check.\n\
              - Expired auth: `rclone config reconnect <remote>:`.\n\
+             - New machine: backups refuse to run until the app data has been restored \
+             or adopted; see `anix-state status`.\n\
              History: {}",
             self.max_age_hours,
             self.history_file.display()
@@ -95,12 +121,15 @@ impl BitCheck for BackupFreshness {
         if self.targets.is_empty() {
             bail!("no targets configured");
         }
+        if self.ops.is_empty() {
+            bail!("ops must name at least one rcrsync operation");
+        }
         if self.max_age_hours <= 0.0 {
             bail!("max_age_hours must be positive");
         }
         let history = std::fs::read_to_string(&self.history_file)
             .with_context(|| format!("reading {}", self.history_file.display()))?;
-        let (seen, skipped) = scan(&history);
+        let (seen, skipped) = scan(&history, &self.ops);
         if skipped > 0 {
             println!("skipped {skipped} unparsable history lines");
         }
@@ -111,7 +140,19 @@ impl BitCheck for BackupFreshness {
             let key = (target.dir.clone(), target.subdir.clone());
             let s = seen.get(&key);
             let failures = s.map_or(0, |s| s.failures_since);
-            match s.and_then(|s| s.last_ok) {
+            let last_ok = s.and_then(|s| s.last_ok);
+            let restored = s
+                .and_then(|s| s.last_restore)
+                .filter(|&r| last_ok.is_none_or(|t| r > t) && now.saturating_sub(r) <= max_age);
+            if let Some(r) = restored {
+                println!(
+                    "{}: restored {:.1}h ago; awaiting its first backup",
+                    target.label(),
+                    now.saturating_sub(r) as f64 / 3600.0
+                );
+                continue;
+            }
+            match last_ok {
                 Some(t) if now.saturating_sub(t) <= max_age => {
                     println!(
                         "{}: last success {:.1}h ago",

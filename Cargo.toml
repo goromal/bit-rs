@@ -79,3 +79,6 @@ path = "src/bin/backup_freshness.rs"
 [[bin]]
 name = "bit-check-cloud-quota"
 path = "src/bin/cloud_quota.rs"
+[[bin]]
+name = "bit-check-restore-drill"
+path = "src/bin/restore_drill.rs"

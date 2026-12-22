@@ -141,6 +141,27 @@ Initial plugins:
   key, so a deleted `~/.ssh/known_hosts` otherwise breaks them silently.
   Optional `seeds` names backup known_hosts files that remediation suggests
   restoring from.
+* `backup_freshness`: requires `history_file` (rcrsync's `history.jsonl`) and
+  `targets` (`dir`, optional `subdir`, as passed to rcrsync). Fails when a
+  target has no successful backup within `max_age_hours` (default 36). Only
+  the rcrsync operations in `ops` count as backups (default `override`,
+  `mirror`, `sync`); downloads such as `copy` and `init` do not. A successful
+  `restore` newer than the last backup passes for `max_age_hours`, so a machine
+  whose app data was just restored is not flagged before its first scheduled
+  backup.
+* `cloud_quota`: requires `files`, the usage snapshots rcrsync writes after
+  each transfer. Fails when a remote is above `max_used_percent` (default 90)
+  or its snapshot is older than `max_age_hours` (default 72). It never runs
+  rclone itself.
+* `restore_drill` (regression): requires `rcrsync` and `targets` (`dir`,
+  optional `subdir`, and the `sqlite` files to verify). For each target it
+  downloads only those databases and their `.anix-state/snapshots/` copies
+  into a scratch directory under `work_dir` (default: system temp) with
+  `rcrsync --no-history restore`, preferring a snapshot over a live copy, and
+  passes when `sqlite3 -readonly <db> 'PRAGMA integrity_check;'` prints `ok`
+  for every one. It runs rclone, which may refresh a single-use OAuth token,
+  so bitd's unit must be able to write the rclone config directory (anixpkgs:
+  `services.bitd.plugins.restore_drill.writablePaths`).
 
 ## NixOS
 

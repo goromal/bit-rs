@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Warns when a local directory and its cloud copy differ, naming the files on
 /// each side. Only lists; it never transfers anything.
@@ -148,6 +148,59 @@ const AUTH_ERRORS: [&str; 5] = [
     "empty token",
     "didn't find section in config",
 ];
+
+/// Box answers this, blaming server load, when a refresh token is no longer
+/// valid, so on its own it cannot be told from a real outage.
+const REFRESH_REFUSED: &str = "temporarily_unavailable";
+/// Box refresh tokens lapse after 60 days without use.
+const REFRESH_TOKEN_DAYS: i64 = 60;
+
+/// The date a remote's access token expired, from rclone's config. That is soon
+/// after its last renewal: access tokens last hours at most.
+fn token_expiry(config: &str, remote: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Token {
+        expiry: String,
+    }
+    let header = format!("[{remote}]");
+    let token = config
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != header)
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key.trim() == "token").then_some(value))?;
+    let token: Token = serde_json::from_str(token).ok()?;
+    token.expiry.get(..10).map(String::from)
+}
+/// Days from the Unix epoch to a `YYYY-MM-DD` date.
+fn epoch_days(date: &str) -> Option<i64> {
+    let mut parts = date.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    // Count years from March, so that a leap day comes last.
+    let (year, month) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let leap_days = year / 4 - year / 100 + year / 400;
+    Some(year * 365 + leap_days + (month * 153 + 2) / 5 + day - 1 - 719_468)
+}
+/// Explains a refused token refresh when the login is old enough to have lapsed.
+fn expired_login(error: &str, config: &str, remote: &str, today: i64) -> Option<String> {
+    if !error.contains(REFRESH_REFUSED) {
+        return None;
+    }
+    let expiry = token_expiry(config, remote)?;
+    let age = today - epoch_days(&expiry)?;
+    (age > REFRESH_TOKEN_DAYS).then(|| {
+        format!(
+            "the {remote} login has probably expired (last renewed around {expiry}, \
+             {age} days ago): run `rclone config reconnect {remote}:`"
+        )
+    })
+}
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -362,6 +415,17 @@ fn summarize(files: &[String], max_listed: usize) -> String {
 }
 
 impl CloudSync {
+    /// The remote's name in rclone's config, e.g. `box` for `box:data`.
+    fn remote_name(&self) -> &str {
+        self.remote.split(':').next().unwrap_or(&self.remote)
+    }
+    /// See `expired_login`; `None` too when the config cannot be read.
+    fn expired_login(&self, error: &str) -> Option<String> {
+        let config = std::fs::read_to_string(&self.rclone_config).ok()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let today = i64::try_from(now.as_secs() / 86_400).ok()?;
+        expired_login(error, &config, self.remote_name(), today)
+    }
     async fn list(&self, path: &str, args: &[&str]) -> Result<Vec<File>, ListError> {
         let deadline = Duration::from_secs(self.list_timeout_seconds);
         let mut command = tokio::process::Command::new(&self.rclone);
@@ -424,11 +488,14 @@ impl CloudSync {
                 Err(ListError::NotFound) => bail!("{} does not exist", self.remote),
                 Err(ListError::Auth(e)) => bail!("cannot log in to {}: {e}", self.remote),
                 Err(ListError::Other(e)) if attempt >= self.attempts => {
+                    // First, so a long error can never cut it off.
+                    let hint = self.expired_login(&e).map(|hint| hint + "\n");
                     return Err(Warning(format!(
-                        "could not compare with {} after {attempt} tries: {e}",
+                        "{}could not compare with {} after {attempt} tries: {e}",
+                        hint.unwrap_or_default(),
                         self.remote
                     ))
-                    .into())
+                    .into());
                 }
                 Err(ListError::Other(_)) => {
                     attempt += 1;
@@ -469,7 +536,7 @@ impl BitCheck for CloudSync {
              - Cannot log in: `rclone config reconnect {}:`.\n\
              Recheck now with `bitctl run <this check> --wait`.",
             self.local.display(),
-            remote.split(':').next().unwrap_or(remote),
+            self.remote_name(),
         )
     }
     async fn check(&self) -> Result<()> {
@@ -543,6 +610,47 @@ mod tests {
         let hashes = local.iter().map(|f| (f.path.clone(), f.clone())).collect();
         let (pairs, cloud_only, local_only) = pair(cloud, local);
         classify(&pairs, &cloud_only, &local_only, &hashes)
+    }
+
+    #[test]
+    fn epoch_days_counts_leap_years() {
+        assert_eq!(epoch_days("1970-01-01"), Some(0));
+        assert_eq!(epoch_days("2000-02-29"), Some(11_016));
+        assert_eq!(epoch_days("2000-03-01"), Some(11_017));
+        assert_eq!(epoch_days("2026-12-27"), Some(20_814));
+        assert_eq!(epoch_days("soon"), None);
+    }
+
+    #[test]
+    fn old_login_explains_a_refused_refresh() {
+        let config = r#"
+[dropbox]
+type = dropbox
+token = {"access_token":"SECRET","expiry":"2026-12-27T17:34:17.1Z"}
+
+[box]
+type = box
+token = {"access_token":"SECRET","refresh_token":"SECRET","expiry":"2026-07-23T19:11:13.1-07:00"}
+
+[bare]
+type = box
+"#;
+        let error = r#"couldn't fetch token: oauth2: "temporarily_unavailable" "overloading""#;
+        let today = epoch_days("2026-12-27").unwrap();
+        assert_eq!(
+            expired_login(error, config, "box", today).unwrap(),
+            "the box login has probably expired (last renewed around 2026-07-23, \
+             157 days ago): run `rclone config reconnect box:`"
+        );
+        // Within the refresh token's life, believe the error.
+        let recent = epoch_days("2026-09-21").unwrap();
+        assert_eq!(expired_login(error, config, "box", recent), None);
+        assert!(expired_login(error, config, "box", recent + 1).is_some());
+        assert_eq!(expired_login(error, config, "dropbox", today), None);
+        // No token, no such remote, or an unrelated error.
+        assert_eq!(expired_login(error, config, "bare", today), None);
+        assert_eq!(expired_login(error, config, "gone", today), None);
+        assert_eq!(expired_login("no such host", config, "box", today), None);
     }
 
     #[test]

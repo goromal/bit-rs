@@ -617,27 +617,27 @@ fn fake_nvidia_smi(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn nvidia_power_flags_capped_gpus() {
     let cases = [
-        ("echo '0, 30.00, 30.00, RTX 500'", true, ""),
-        ("echo '0, 20.00, 30.00, RTX 500'", true, ""),
+        ("echo '0, 30.00, 30.00, RTX 500'", 0, ""),
+        ("echo '0, 20.00, 30.00, RTX 500'", 0, ""),
         (
             "echo '0, 6.00, 30.00, RTX 500'",
-            false,
+            3,
             "capped at 6.00 W of 30.00 W",
         ),
         (
             "echo '0, [N/A], [N/A], A'; echo '1, 6.00, 30.00, B'",
-            false,
+            3,
             "GPU 1 (B) capped",
         ),
-        ("echo '0, [N/A], [N/A], RTX 500'", false, "no GPU reported"),
-        ("echo 'garbage'", false, "unexpected nvidia-smi row"),
+        ("echo '0, [N/A], [N/A], RTX 500'", 1, "no GPU reported"),
+        ("echo 'garbage'", 1, "unexpected nvidia-smi row"),
         (
             "echo 'no devices' >&2; exit 9",
-            false,
+            1,
             "nvidia-smi failed: no devices",
         ),
     ];
-    for (body, pass, message) in cases {
+    for (body, code, message) in cases {
         let dir = tempfile::tempdir().unwrap();
         let smi = fake_nvidia_smi(dir.path(), body);
         let output = plugin(
@@ -646,7 +646,7 @@ async fn nvidia_power_flags_capped_gpus() {
         )
         .await;
         let text = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.success(), pass, "{body}: {text}");
+        assert_eq!(output.status.code(), Some(code), "{body}: {text}");
         assert!(text.contains(message), "{body}: {text}");
     }
     let output = plugin(

@@ -4,7 +4,7 @@ use bit_rs::plugin::{BitCheck, Warning};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Warns about files in the home directory that no cloud-synced directory
 /// covers, totalled per directory. Being covered means only that a sync exists;
@@ -20,6 +20,9 @@ struct HomeCoverage {
     /// Paths relative to `home` that are fine to lose or kept safe elsewhere.
     #[serde(default)]
     ignore: Vec<PathBuf>,
+    /// More paths to ignore, one per line. Read on every check, so edits need
+    /// no restart. A missing file ignores nothing.
+    ignore_file: Option<PathBuf>,
     #[serde(default = "max_listed")]
     max_listed: usize,
 }
@@ -34,7 +37,9 @@ struct Uncovered {
     bytes: u64,
 }
 struct Scan<'a> {
-    config: &'a HomeCoverage,
+    home: &'a Path,
+    /// Covered and ignored paths, relative to `home`.
+    skip: HashSet<PathBuf>,
     /// Mount points on another device. Read from the kernel's table, since
     /// even a stat of a dead network mount can hang.
     foreign: HashSet<PathBuf>,
@@ -54,13 +59,10 @@ fn foreign_mounts(mountinfo: &str, device: &str) -> HashSet<PathBuf> {
 }
 impl Scan<'_> {
     fn skipped(&self, relative: &Path) -> bool {
-        let listed = |list: &[PathBuf]| list.iter().any(|p| p == relative);
-        listed(&self.config.covered)
-            || listed(&self.config.ignore)
-            || self.foreign.contains(&self.config.home.join(relative))
+        self.skip.contains(relative) || self.foreign.contains(&self.home.join(relative))
     }
     fn entries(&mut self, relative: &Path) -> Vec<(PathBuf, std::fs::Metadata)> {
-        let Ok(dir) = std::fs::read_dir(self.config.home.join(relative)) else {
+        let Ok(dir) = std::fs::read_dir(self.home.join(relative)) else {
             self.unreadable += 1;
             return Vec::new();
         };
@@ -72,7 +74,7 @@ impl Scan<'_> {
         paths
             .into_iter()
             .filter_map(|p| {
-                let metadata = std::fs::symlink_metadata(self.config.home.join(&p)).ok()?;
+                let metadata = std::fs::symlink_metadata(self.home.join(&p)).ok()?;
                 Some((p, metadata))
             })
             .collect()
@@ -156,36 +158,62 @@ fn report(found: &[Uncovered], max_listed: usize) -> String {
     lines.join("\n")
 }
 
+impl HomeCoverage {
+    /// Every path to leave out, relative to `home`.
+    fn skip(&self) -> Result<HashSet<PathBuf>> {
+        let mut skip: HashSet<PathBuf> = self.covered.iter().chain(&self.ignore).cloned().collect();
+        if let Some(file) = &self.ignore_file {
+            match std::fs::read_to_string(file) {
+                Ok(text) => skip.extend(
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(PathBuf::from),
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+            }
+        }
+        // Anything else could never match, silently ignoring nothing.
+        if let Some(p) = skip.iter().find(|p| {
+            p.as_os_str().is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_)))
+        }) {
+            bail!("{p:?} must be a plain path relative to home");
+        }
+        Ok(skip)
+    }
+}
+
 #[async_trait]
 impl BitCheck for HomeCoverage {
     fn remediation(&self) -> String {
+        let ignore = match &self.ignore_file {
+            Some(file) => format!(
+                "add it to the ignore list in RCRSync UI, or as a line in {}",
+                file.display()
+            ),
+            None => "add it to services.bitd.plugins.home_coverage.settings.ignore".into(),
+        };
         format!(
             "Files under {} exist only on this machine. For each entry:\n\
              - Worth keeping: move it into a synced directory, or add its directory to \
              machines.base.cloudDirs in anixpkgs.\n\
              - Not needed: delete it.\n\
-             - Fine to lose, or safe elsewhere: add it to \
-             services.bitd.plugins.home_coverage.settings.ignore.\n\
+             - Fine to lose, or safe elsewhere: {ignore}.\n\
              Hidden top-level entries, symlinks and other filesystems are not examined.",
             self.home.display()
         )
     }
     async fn check(&self) -> Result<()> {
-        if let Some(p) = self
-            .covered
-            .iter()
-            .chain(&self.ignore)
-            .find(|p| p.is_absolute() || p.as_os_str().is_empty())
-        {
-            bail!("{p:?} must be a path relative to home");
-        }
+        let skip = self.skip()?;
         let device = std::fs::metadata(&self.home)
             .with_context(|| format!("reading {}", self.home.display()))?
             .dev();
         let device = format!("{}:{}", libc::major(device), libc::minor(device));
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")?;
         let mut scan = Scan {
-            config: self,
+            home: &self.home,
+            skip,
             foreign: foreign_mounts(&mountinfo, &device),
             unreadable: 0,
         };

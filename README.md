@@ -172,8 +172,9 @@ Initial plugins:
   and `list_timeout_seconds` (default 75) suit large directories on a remote
   that rejects bursts, such as Box.
 * `home_coverage`: requires `home` and `covered` (synced directories relative to
-  it); takes paths to `ignore`. Warns about files outside both, totalled per
-  top-level entry and largest first. Hidden top-level entries, symlinks and
+  it); takes paths to `ignore`, and an `ignore_file` listing more, one per line,
+  that is read on every check. Warns about files outside all of these, totalled
+  per top-level entry and largest first. Hidden top-level entries, symlinks and
   other filesystems are not examined.
 * `cloud_quota`: requires `files`, the usage snapshots rcrsync writes after
   each transfer. Fails when a remote is above `max_used_percent` (default 90)

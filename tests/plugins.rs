@@ -1529,7 +1529,24 @@ async fn home_coverage_reports_unsynced_files_only() {
     let all = json!(["code", "photos", "nested/extra", "note.txt"]);
     let output = run(json!(["synced", "nested/synced"]), all).await;
     assert!(output.status.success());
-    for covered in [json!(["/synced"]), json!([""])] {
+    for covered in [json!(["/synced"]), json!([""]), json!(["../synced"])] {
         assert_eq!(run(covered, json!([])).await.status.code(), Some(1));
     }
+
+    let file = dir.path().join("ignore.txt");
+    let run = || {
+        plugin(
+            env!("CARGO_BIN_EXE_bit-check-home-coverage"),
+            json!({"home":home,"covered":["synced","nested/synced"],"ignore":["code"],"ignore_file":file}),
+        )
+    };
+    assert_eq!(
+        run().await.status.code(),
+        Some(3),
+        "a missing file is empty"
+    );
+    std::fs::write(&file, "photos/\n\nnested/extra\nnote.txt\n").unwrap();
+    assert!(run().await.status.success());
+    std::fs::write(&file, "~/photos\n/photos\n").unwrap();
+    assert_eq!(run().await.status.code(), Some(1));
 }

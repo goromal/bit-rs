@@ -1485,6 +1485,27 @@ async fn cloud_sync_pass_warning_failure_and_configuration() {
             .count(),
         2
     );
+    let ignored = |lines: &str| {
+        let file = dir.path().join("ignore.txt");
+        std::fs::write(&file, lines).unwrap();
+        let mut config = config("box:drifted");
+        config["ignore"] = json!({"file":file,"local":"stuff"});
+        config
+    };
+    for (lines, code, message) in [
+        (
+            "stuff/x\nother\n",
+            3,
+            "would also transfer ignored paths: x",
+        ),
+        ("stuff\n", 0, "is on the ignore list"),
+        ("/stuff\n", 1, "must be a plain path relative to home"),
+    ] {
+        let output = plugin(env!("CARGO_BIN_EXE_bit-check-cloud-sync"), ignored(lines)).await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(code), "{lines}: {text}");
+        assert!(text.contains(message), "{lines}: {text}");
+    }
     let mut missing = config("box:synced");
     missing["local"] = json!(dir.path().join("absent"));
     let mut unknown = config("box:synced");

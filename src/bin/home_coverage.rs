@@ -1,10 +1,11 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use async_trait::async_trait;
+use bit_rs::ignore;
 use bit_rs::plugin::{BitCheck, Warning};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// Warns about files in the home directory that no cloud-synced directory
 /// covers, totalled per directory. Being covered means only that a sync exists;
@@ -163,23 +164,9 @@ impl HomeCoverage {
     fn skip(&self) -> Result<HashSet<PathBuf>> {
         let mut skip: HashSet<PathBuf> = self.covered.iter().chain(&self.ignore).cloned().collect();
         if let Some(file) = &self.ignore_file {
-            match std::fs::read_to_string(file) {
-                Ok(text) => skip.extend(
-                    text.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(PathBuf::from),
-                ),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
-            }
+            skip.extend(ignore::read(file)?);
         }
-        // Anything else could never match, silently ignoring nothing.
-        if let Some(p) = skip.iter().find(|p| {
-            p.as_os_str().is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_)))
-        }) {
-            bail!("{p:?} must be a plain path relative to home");
-        }
+        ignore::require_relative(&skip)?;
         Ok(skip)
     }
 }

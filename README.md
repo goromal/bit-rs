@@ -160,15 +160,21 @@ Initial plugins:
   backup.
 * `cloud_sync`: requires `rclone`, `rclone_config`, `remote`, `local`, and
   `rcrsync_args` (how rcrsync names the directory); takes rcrsync's `excludes`.
-  Warns when the two sides differ, naming up to `max_listed` (default 10) files
-  per category (cloud newer, local newer, contents differ, cloud only, local
+  Warns when the two sides differ, showing up to `max_listed` (default 10) files,
+  or file counts per top-level folder when there are more, per category (cloud newer, local newer, contents differ, cloud only, local
   only) and the rcrsync command that loses nothing, if there is one. It cannot
   tell a file added on one side from one deleted on the other. Files compare by
   size and time, then by hash when only the time differs. An unreachable remote
   is a warning after `attempts` (default 3) tries `retry_seconds` (default 20)
   apart; a failed login or missing directory is a failure. File names appear
   in the check's detail. It only lists, but rclone may refresh its OAuth token,
-  so bitd's unit must be able to write the rclone config directory.
+  so bitd's unit must be able to write the rclone config directory. `tps_limit`
+  and `list_timeout_seconds` (default 75) suit large directories on a remote
+  that rejects bursts, such as Box.
+* `home_coverage`: requires `home` and `covered` (synced directories relative to
+  it); takes paths to `ignore`. Warns about files outside both, totalled per
+  top-level entry and largest first. Hidden top-level entries, symlinks and
+  other filesystems are not examined.
 * `cloud_quota`: requires `files`, the usage snapshots rcrsync writes after
   each transfer. Fails when a remote is above `max_used_percent` (default 90)
   or its snapshot is older than `max_age_hours` (default 72). It never runs

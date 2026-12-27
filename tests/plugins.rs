@@ -1494,3 +1494,42 @@ async fn cloud_sync_pass_warning_failure_and_configuration() {
         assert_eq!(output.status.code(), Some(1), "{config}");
     }
 }
+#[tokio::test]
+async fn home_coverage_reports_unsynced_files_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    for (path, bytes) in [
+        ("synced/a", 9),
+        ("nested/synced/a", 9),
+        ("nested/extra/b", 2000),
+        ("photos/c", 3000),
+        ("photos/deep/.d", 1000),
+        ("code/e", 9),
+        ("note.txt", 5),
+        (".hidden/f", 9),
+    ] {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![0; bytes]).unwrap();
+    }
+    std::fs::create_dir(home.join("empty")).unwrap();
+    std::os::unix::fs::symlink(home.join("synced"), home.join("link")).unwrap();
+    let run = |covered: Value, ignore: Value| {
+        plugin(
+            env!("CARGO_BIN_EXE_bit-check-home-coverage"),
+            json!({"home":home,"covered":covered,"ignore":ignore}),
+        )
+    };
+    let output = run(json!(["synced", "nested/synced"]), json!(["code"])).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    let expected = "4 files (6.0 KB) in the home directory have no cloud copy configured\n\
+                    photos/: 2 files, 4.0 KB\nnested/: 1 file, 2.0 KB\nnote.txt: 1 file, 5 B\n";
+    assert!(text.contains(expected), "{text}");
+    let all = json!(["code", "photos", "nested/extra", "note.txt"]);
+    let output = run(json!(["synced", "nested/synced"]), all).await;
+    assert!(output.status.success());
+    for covered in [json!(["/synced"]), json!([""])] {
+        assert_eq!(run(covered, json!([])).await.status.code(), Some(1));
+    }
+}

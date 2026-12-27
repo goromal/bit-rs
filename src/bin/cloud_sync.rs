@@ -27,7 +27,7 @@ struct CloudSync {
     /// rclone `--exclude` patterns, as rcrsync applies them.
     #[serde(default)]
     excludes: Vec<String>,
-    /// Files named per category; the rest are counted.
+    /// Entries shown per category. Longer lists are totalled by top-level folder.
     #[serde(default = "max_listed")]
     max_listed: usize,
     /// Tries before an unreachable remote is reported.
@@ -35,6 +35,16 @@ struct CloudSync {
     attempts: u32,
     #[serde(default = "retry_seconds")]
     retry_seconds: u64,
+    /// Deadline for one listing.
+    #[serde(default = "list_timeout_seconds")]
+    list_timeout_seconds: u64,
+    /// Cap on cloud requests per second; 0 leaves it to rclone. Box lists one
+    /// folder per request and rejects bursts, which would also hit backups.
+    #[serde(default)]
+    tps_limit: f64,
+}
+fn list_timeout_seconds() -> u64 {
+    75
 }
 fn max_listed() -> usize {
     10
@@ -45,7 +55,6 @@ fn attempts() -> u32 {
 fn retry_seconds() -> u64 {
     20
 }
-const RCLONE_TIMEOUT: Duration = Duration::from_secs(75);
 /// rclone's exit status for a directory that does not exist.
 const NOT_FOUND: i32 = 3;
 /// Errors that retrying cannot fix: the remote needs reconfiguring.
@@ -215,23 +224,46 @@ impl Drift {
             if files.is_empty() {
                 continue;
             }
-            let shown = &files[..files.len().min(max_listed)];
-            let more = match files.len() - shown.len() {
-                0 => String::new(),
-                n => format!(", and {n} more"),
-            };
             lines.push(format!(
-                "{label} ({}): {}{more}",
+                "{label} ({}): {}",
                 files.len(),
-                shown.join(", ")
+                summarize(files, max_listed)
             ));
         }
         lines.join("\n")
     }
 }
 
+/// Every file if they fit, else file counts per top-level folder, largest first.
+fn summarize(files: &[String], max_listed: usize) -> String {
+    if files.len() <= max_listed {
+        return files.join(", ");
+    }
+    let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for file in files {
+        let key = file.split_once('/').map_or(file.as_str(), |(top, _)| top);
+        folders.entry(key).or_default().push(file);
+    }
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
+    let mut shown: Vec<String> = folders
+        .iter()
+        .take(max_listed)
+        .map(|(top, files)| match files[..] {
+            [file] => file.to_string(),
+            _ => format!("{top}/ ({})", files.len()),
+        })
+        .collect();
+    let rest: usize = folders.iter().skip(max_listed).map(|(_, f)| f.len()).sum();
+    if rest > 0 {
+        shown.push(format!("and {rest} more"));
+    }
+    shown.join(", ")
+}
+
 impl CloudSync {
     async fn list(&self, path: &str, args: &[&str]) -> Result<Vec<File>, ListError> {
+        let deadline = Duration::from_secs(self.list_timeout_seconds);
         let mut command = tokio::process::Command::new(&self.rclone);
         command
             .arg("--config")
@@ -244,13 +276,13 @@ impl CloudSync {
             .env("TZ", "UTC")
             .stdin(Stdio::null())
             .kill_on_drop(true);
-        let output = match tokio::time::timeout(RCLONE_TIMEOUT, command.output()).await {
+        let output = match tokio::time::timeout(deadline, command.output()).await {
             Ok(Ok(output)) => output,
             Ok(Err(e)) => return Err(ListError::Other(format!("cannot run rclone: {e}"))),
             Err(_) => {
                 return Err(ListError::Other(format!(
                     "no answer within {} s",
-                    RCLONE_TIMEOUT.as_secs()
+                    deadline.as_secs()
                 )))
             }
         };
@@ -352,8 +384,12 @@ impl BitCheck for CloudSync {
             .map(|p| format!("--exclude={p}"))
             .collect();
         let local_args: Vec<&str> = excludes.iter().map(String::as_str).collect();
+        let tps_limit = self.tps_limit.to_string();
         let mut cloud_args = local_args.clone();
         cloud_args.push("--hash");
+        if self.tps_limit > 0.0 {
+            cloud_args.extend(["--tpslimit", &tps_limit]);
+        }
         let cloud = self.list_cloud(&cloud_args).await?;
         let local = self.list_local(&local_args).await?;
         let (pairs, cloud_only, local_only) = pair(cloud, local);
@@ -478,6 +514,15 @@ mod tests {
             ..Default::default()
         };
         assert!(undated.suggestion("x").starts_with("both"));
+    }
+
+    #[test]
+    fn long_lists_are_totalled_by_folder() {
+        let files: Vec<String> = ["a/1", "b/1", "b/2", "b/c/3", "d/1", "d/2", "loose"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(summarize(&files, 7), files.join(", "));
+        assert_eq!(summarize(&files, 3), "b/ (3), d/ (2), a/1, and 1 more");
     }
 
     #[test]

@@ -57,10 +57,14 @@ fn state_label(c: &Check) -> String {
 fn failing(c: &Check) -> bool {
     matches!(state(c), State::Failed | State::TimedOut)
 }
-/// Failed and timed-out checks first; the stable sort keeps the daemon's
-/// alphabetical order within each group.
-fn failures_first(checks: &mut [Check]) {
-    checks.sort_by_key(|c| !failing(c));
+/// Failed and timed-out checks first, then warnings; the stable sort keeps the
+/// daemon's alphabetical order within each group.
+fn worst_first(checks: &mut [Check]) {
+    checks.sort_by_key(|c| match state(c) {
+        _ if failing(c) => 0,
+        State::Warning => 1,
+        _ => 2,
+    });
 }
 fn json(c: &Check) -> serde_json::Value {
     serde_json::json!({"name":c.name,"kind":Kind::try_from(c.kind).unwrap_or(Kind::Unspecified).as_str_name(),"state":state(c).as_str_name(),"run_id":c.run_id,"detail":c.detail,"running":c.running,"progress":c.progress,"started_unix_ms":c.started_unix_ms,"finished_unix_ms":c.finished_unix_ms,"rate_hz":c.rate_hz,"timeout_ms":c.timeout_ms,"remediation":c.remediation})
@@ -144,7 +148,7 @@ fn print_checks(checks: &[Check]) {
             "{:<24} {:<12} {}",
             c.name,
             format!("{}{running}", state(c).as_str_name()),
-            detail(c)
+            detail(c).replace('\n', "\n    ")
         );
     }
 }
@@ -191,7 +195,10 @@ async fn main() -> Result<()> {
                 }
                 if results.iter().all(|c| !c.running) {
                     print_checks(&results);
-                    if results.iter().any(|c| state(c) != State::Passed) {
+                    if results
+                        .iter()
+                        .any(|c| !matches!(state(c), State::Passed | State::Warning))
+                    {
                         bail!("one or more checks failed");
                     }
                     break;
@@ -229,7 +236,7 @@ async fn tui(mut client: BitServiceClient<Channel>) -> Result<()> {
                         .and_then(|i| checks.get(i))
                         .map(|c: &Check| c.name.clone());
                     checks = r.into_inner().checks;
-                    failures_first(&mut checks);
+                    worst_first(&mut checks);
                     if let Some(i) = name.and_then(|n| checks.iter().position(|c| c.name == n)) {
                         selection.select(Some(i));
                     }
@@ -247,10 +254,15 @@ async fn tui(mut client: BitServiceClient<Channel>) -> Result<()> {
         terminal.draw(|f| {
             let hint_rows =
                 selected.map_or(0, |c| 1 + wrapped_rows(remediation_text(c), f.area().width));
+            let detail = format!(
+                "{}\n{message}",
+                selected.map(detail).unwrap_or("No checks configured")
+            );
+            let detail_rows = 1 + wrapped_rows(&detail, f.area().width).clamp(2, 10);
             let areas = Layout::vertical([
                 Constraint::Length(3),
                 Constraint::Min(3),
-                Constraint::Length(3),
+                Constraint::Length(detail_rows),
                 Constraint::Max(hint_rows),
                 Constraint::Length(2),
             ])
@@ -266,7 +278,8 @@ async fn tui(mut client: BitServiceClient<Channel>) -> Result<()> {
                 let color = match state(c) {
                     State::Passed => Color::Green,
                     State::Failed | State::TimedOut => Color::Red,
-                    _ if c.running => Color::Yellow,
+                    State::Warning => Color::Yellow,
+                    _ if c.running => Color::Blue,
                     _ => Color::DarkGray,
                 };
                 Row::new(vec![
@@ -289,9 +302,9 @@ async fn tui(mut client: BitServiceClient<Channel>) -> Result<()> {
             .row_highlight_style(Style::default().bg(Color::DarkGray))
             .highlight_symbol("› ");
             f.render_stateful_widget(table, areas[1], &mut selection);
-            let detail = selected.map(detail).unwrap_or("No checks configured");
             f.render_widget(
-                Paragraph::new(format!("{detail}\n{message}"))
+                Paragraph::new(detail)
+                    .wrap(Wrap { trim: false })
                     .block(Block::default().borders(Borders::TOP)),
                 areas[2],
             );
@@ -302,7 +315,7 @@ async fn tui(mut client: BitServiceClient<Channel>) -> Result<()> {
                         .block(
                             Block::default()
                                 .borders(Borders::TOP)
-                                .title(format!(" If {} fails ", c.name))
+                                .title(format!(" If {} fails or warns ", c.name))
                                 .title_style(Style::default().fg(Color::Yellow).bold()),
                         ),
                     areas[3],
@@ -377,10 +390,11 @@ mod tests {
             named("c", State::Idle),
             named("d", State::Failed),
             named("e", State::Idle),
+            named("f", State::Warning),
         ];
-        failures_first(&mut checks);
+        worst_first(&mut checks);
         let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["b", "d", "a", "c", "e"]);
+        assert_eq!(names, ["b", "d", "f", "a", "c", "e"]);
     }
 
     #[test]

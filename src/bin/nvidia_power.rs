@@ -1,10 +1,10 @@
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
-use bit_rs::plugin::BitCheck;
+use bit_rs::plugin::{BitCheck, Warning};
 use serde::Deserialize;
 
-/// Fails when a GPU's enforced power limit sits far below its default. Laptop
-/// firmware can leave the dGPU capped after a resume (e.g. 6 W of 30 W), which
+/// Warns when a GPU's enforced power limit sits far below its default: the GPU
+/// works, but slowly. That is normal on battery, but laptop firmware can also leave the dGPU capped after a resume (e.g. 6 W of 30 W), which
 /// pins it near idle clocks and silently makes GPU jobs an order of magnitude
 /// slower until reboot.
 #[derive(Deserialize)]
@@ -57,9 +57,9 @@ impl BitCheck for NvidiaPower {
         format!(
             "A capped GPU runs near idle clocks, so GPU jobs (e.g. ComfyUI) take many \
              times longer.\n\
-             - Reboot: firmware can leave the limit capped after a resume, notably \
-             hybrid-sleep, and only a reboot resets it.\n\
-             - Confirm AC power is connected; on battery the platform caps the GPU.\n\
+             - Connect AC power: on battery the platform caps the GPU.\n\
+             - Still capped on AC: reboot. Firmware can leave the limit capped after a \
+             resume, notably hybrid-sleep, and only a reboot resets it.\n\
              - Inspect: `{smi} -q -d POWER,PERFORMANCE` (Current vs Default Power \
              Limit, Clocks Event Reasons).",
             smi = self.nvidia_smi
@@ -108,10 +108,12 @@ impl BitCheck for NvidiaPower {
             }
         }
         if !capped.is_empty() {
-            bail!(
-                "{}; GPU work will run far slower than normal (a reboot resets the limit)",
+            return Err(Warning(format!(
+                "{}; GPU work will run far slower than normal (expected on battery; \
+                 on AC power, a reboot resets the limit)",
                 capped.join("; ")
-            );
+            ))
+            .into());
         }
         ensure!(checked > 0, "no GPU reported its power limits");
         Ok(())

@@ -20,10 +20,14 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let address = config.listen;
+    let statsd = config.statsd;
     let (stop, rx) = tokio::sync::watch::channel(false);
     let service = Service::new(config, rx);
     service.load_remediation().await;
     service.start_health().await;
+    if let Some(statsd) = statsd {
+        service.start_statsd(statsd);
+    }
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("bitd listening on {address}");
     let result = tonic::transport::Server::builder()

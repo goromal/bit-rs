@@ -6,6 +6,9 @@ use std::{collections::HashSet, net::SocketAddr, path::PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: SocketAddr,
+    /// Where to send each health check's state as a statsd gauge, if anywhere.
+    #[serde(default)]
+    pub statsd: Option<SocketAddr>,
     pub checks: Vec<CheckConfig>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]

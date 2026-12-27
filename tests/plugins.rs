@@ -617,27 +617,27 @@ fn fake_nvidia_smi(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
 #[tokio::test]
 async fn nvidia_power_flags_capped_gpus() {
     let cases = [
-        ("echo '0, 30.00, 30.00, RTX 500'", true, ""),
-        ("echo '0, 20.00, 30.00, RTX 500'", true, ""),
+        ("echo '0, 30.00, 30.00, RTX 500'", 0, ""),
+        ("echo '0, 20.00, 30.00, RTX 500'", 0, ""),
         (
             "echo '0, 6.00, 30.00, RTX 500'",
-            false,
+            3,
             "capped at 6.00 W of 30.00 W",
         ),
         (
             "echo '0, [N/A], [N/A], A'; echo '1, 6.00, 30.00, B'",
-            false,
+            3,
             "GPU 1 (B) capped",
         ),
-        ("echo '0, [N/A], [N/A], RTX 500'", false, "no GPU reported"),
-        ("echo 'garbage'", false, "unexpected nvidia-smi row"),
+        ("echo '0, [N/A], [N/A], RTX 500'", 1, "no GPU reported"),
+        ("echo 'garbage'", 1, "unexpected nvidia-smi row"),
         (
             "echo 'no devices' >&2; exit 9",
-            false,
+            1,
             "nvidia-smi failed: no devices",
         ),
     ];
-    for (body, pass, message) in cases {
+    for (body, code, message) in cases {
         let dir = tempfile::tempdir().unwrap();
         let smi = fake_nvidia_smi(dir.path(), body);
         let output = plugin(
@@ -646,7 +646,7 @@ async fn nvidia_power_flags_capped_gpus() {
         )
         .await;
         let text = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.success(), pass, "{body}: {text}");
+        assert_eq!(output.status.code(), Some(code), "{body}: {text}");
         assert!(text.contains(message), "{body}: {text}");
     }
     let output = plugin(
@@ -1418,4 +1418,135 @@ async fn restore_drill_restores_and_checks_every_database() {
         .await;
         assert!(!output.status.success(), "{config}");
     }
+}
+#[tokio::test]
+async fn cloud_sync_pass_warning_failure_and_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("local");
+    std::fs::create_dir(&local).unwrap();
+    let fixture = |name: &str, value: Value| {
+        std::fs::write(dir.path().join(name), value.to_string()).unwrap();
+    };
+    let file = |path: &str, day: u32| {
+        json!({"Path":path,"Name":path,"Size":4,"ModTime":format!("2026-12-{day}T10:00:00Z"),
+               "IsDir":false,"Hashes":{"dropbox":"aa"}})
+    };
+    fixture("synced.json", json!([file("a", 10), file("b", 20)]));
+    // The contents of b decide, since only its time differs.
+    fixture("local.json", json!([file("a", 10), file("b", 15)]));
+    fixture("hashed.json", json!([file("b", 15)]));
+    fixture(
+        "drifted.json",
+        json!([file("a", 10), file("b", 20), file("c", 20)]),
+    );
+    let rclone = dir.path().join("rclone");
+    common::write_script(
+        &rclone,
+        &format!(
+            "cd '{}'\ncase \"$*\" in\n\
+             *--files-from-raw*) cat hashed.json;;\n\
+             *box:synced) cat synced.json;;\n\
+             *box:drifted) cat drifted.json;;\n\
+             *box:login) echo '2026/12/26 10:00:00 ERROR : token expired: invalid_grant' >&2; exit 1;;\n\
+             *box:gone) echo 'directory not found' >&2; exit 3;;\n\
+             *box:*) echo x >> tries; echo 'dial tcp: no route' >&2; exit 1;;\n\
+             *) cat local.json;;\nesac",
+            dir.path().display()
+        ),
+    );
+    let config = |remote: &str| {
+        json!({"rclone":rclone,"rclone_config":"/nonexistent","remote":remote,"local":local,
+               "rcrsync_args":"stuff","attempts":2,"retry_seconds":0})
+    };
+    for (remote, code, message) in [
+        ("box:synced", 0, "2 files match box:synced"),
+        (
+            "box:drifted",
+            3,
+            "cloud is ahead: rcrsync copy stuff\ncloud only (1): c",
+        ),
+        (
+            "box:login",
+            1,
+            "cannot log in to box:login: token expired: invalid_grant",
+        ),
+        ("box:gone", 1, "box:gone does not exist"),
+        ("box:offline", 3, "after 2 tries: dial tcp: no route"),
+    ] {
+        let output = plugin(env!("CARGO_BIN_EXE_bit-check-cloud-sync"), config(remote)).await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(code), "{remote}: {text}");
+        assert!(text.contains(message), "{remote}: {text}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("tries"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    let mut missing = config("box:synced");
+    missing["local"] = json!(dir.path().join("absent"));
+    let mut unknown = config("box:synced");
+    unknown["bogus"] = json!(1);
+    for config in [missing, unknown, json!({"remote":"box:synced"})] {
+        let output = plugin(env!("CARGO_BIN_EXE_bit-check-cloud-sync"), config.clone()).await;
+        assert_eq!(output.status.code(), Some(1), "{config}");
+    }
+}
+#[tokio::test]
+async fn home_coverage_reports_unsynced_files_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    for (path, bytes) in [
+        ("synced/a", 9),
+        ("nested/synced/a", 9),
+        ("nested/extra/b", 2000),
+        ("photos/c", 3000),
+        ("photos/deep/.d", 1000),
+        ("code/e", 9),
+        ("note.txt", 5),
+        (".hidden/f", 9),
+    ] {
+        let path = home.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![0; bytes]).unwrap();
+    }
+    std::fs::create_dir(home.join("empty")).unwrap();
+    std::os::unix::fs::symlink(home.join("synced"), home.join("link")).unwrap();
+    let run = |covered: Value, ignore: Value| {
+        plugin(
+            env!("CARGO_BIN_EXE_bit-check-home-coverage"),
+            json!({"home":home,"covered":covered,"ignore":ignore}),
+        )
+    };
+    let output = run(json!(["synced", "nested/synced"]), json!(["code"])).await;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{text}");
+    let expected = "4 files (6.0 KB) in the home directory have no cloud copy configured\n\
+                    photos/: 2 files, 4.0 KB\nnested/: 1 file, 2.0 KB\nnote.txt: 1 file, 5 B\n";
+    assert!(text.contains(expected), "{text}");
+    let all = json!(["code", "photos", "nested/extra", "note.txt"]);
+    let output = run(json!(["synced", "nested/synced"]), all).await;
+    assert!(output.status.success());
+    for covered in [json!(["/synced"]), json!([""]), json!(["../synced"])] {
+        assert_eq!(run(covered, json!([])).await.status.code(), Some(1));
+    }
+
+    let file = dir.path().join("ignore.txt");
+    let run = || {
+        plugin(
+            env!("CARGO_BIN_EXE_bit-check-home-coverage"),
+            json!({"home":home,"covered":["synced","nested/synced"],"ignore":["code"],"ignore_file":file}),
+        )
+    };
+    assert_eq!(
+        run().await.status.code(),
+        Some(3),
+        "a missing file is empty"
+    );
+    std::fs::write(&file, "photos/\n\nnested/extra\nnote.txt\n").unwrap();
+    assert!(run().await.status.success());
+    std::fs::write(&file, "~/photos\n/photos\n").unwrap();
+    assert_eq!(run().await.status.code(), Some(1));
 }

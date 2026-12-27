@@ -82,3 +82,9 @@ path = "src/bin/cloud_quota.rs"
 [[bin]]
 name = "bit-check-restore-drill"
 path = "src/bin/restore_drill.rs"
+[[bin]]
+name = "bit-check-cloud-sync"
+path = "src/bin/cloud_sync.rs"
+[[bin]]
+name = "bit-check-home-coverage"
+path = "src/bin/home_coverage.rs"

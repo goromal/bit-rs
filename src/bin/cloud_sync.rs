@@ -1,0 +1,539 @@
+use anyhow::{bail, Context, Result};
+use async_trait::async_trait;
+use bit_rs::plugin::{BitCheck, Warning};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+/// Warns when a local directory and its cloud copy differ, naming the files on
+/// each side. Only lists; it never transfers anything.
+///
+/// Files are compared as rclone's transfers compare them, by size and
+/// modification time. Contents are hashed only when just the time differs, so
+/// large unchanged files are not re-read on every run.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudSync {
+    rclone: PathBuf,
+    rclone_config: PathBuf,
+    /// rclone path, e.g. `dropbox:secrets`.
+    remote: String,
+    local: PathBuf,
+    /// rcrsync arguments naming this directory, e.g. `secrets` or `data 3D`.
+    rcrsync_args: String,
+    /// rclone `--exclude` patterns, as rcrsync applies them.
+    #[serde(default)]
+    excludes: Vec<String>,
+    /// Entries shown per category. Longer lists are totalled by top-level folder.
+    #[serde(default = "max_listed")]
+    max_listed: usize,
+    /// Tries before an unreachable remote is reported.
+    #[serde(default = "attempts")]
+    attempts: u32,
+    #[serde(default = "retry_seconds")]
+    retry_seconds: u64,
+    /// Deadline for one listing.
+    #[serde(default = "list_timeout_seconds")]
+    list_timeout_seconds: u64,
+    /// Cap on cloud requests per second; 0 leaves it to rclone. Box lists one
+    /// folder per request and rejects bursts, which would also hit backups.
+    #[serde(default)]
+    tps_limit: f64,
+}
+fn list_timeout_seconds() -> u64 {
+    75
+}
+fn max_listed() -> usize {
+    10
+}
+fn attempts() -> u32 {
+    3
+}
+fn retry_seconds() -> u64 {
+    20
+}
+/// rclone's exit status for a directory that does not exist.
+const NOT_FOUND: i32 = 3;
+/// Errors that retrying cannot fix: the remote needs reconfiguring.
+const AUTH_ERRORS: [&str; 5] = [
+    "invalid_grant",
+    "invalid_access_token",
+    "config reconnect",
+    "empty token",
+    "didn't find section in config",
+];
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct File {
+    path: String,
+    size: i64,
+    mod_time: String,
+    #[serde(default)]
+    hashes: BTreeMap<String, String>,
+}
+impl File {
+    /// UTC to the second, e.g. `2026-12-20T15:40:35`; rclone runs with TZ=UTC.
+    fn time(&self) -> &str {
+        self.mod_time.get(..19).unwrap_or(&self.mod_time)
+    }
+    fn date(&self) -> &str {
+        self.mod_time.get(..10).unwrap_or(&self.mod_time)
+    }
+}
+
+enum ListError {
+    NotFound,
+    Auth(String),
+    Other(String),
+}
+
+/// Paths on each side, sorted, with dates where they help.
+#[derive(Debug, Default, PartialEq)]
+struct Drift {
+    cloud_newer: Vec<String>,
+    local_newer: Vec<String>,
+    /// Contents differ although the times agree.
+    undated: Vec<String>,
+    cloud_only: Vec<String>,
+    local_only: Vec<String>,
+}
+
+/// Pairs files by path, then by path ignoring case: Dropbox and Box do not
+/// preserve or distinguish case the way the local filesystem does.
+fn pair(cloud: Vec<File>, local: Vec<File>) -> (Vec<(File, File)>, Vec<File>, Vec<File>) {
+    let mut by_path: HashMap<String, File> =
+        local.into_iter().map(|f| (f.path.clone(), f)).collect();
+    let (mut pairs, mut unmatched) = (Vec::new(), Vec::new());
+    for c in cloud {
+        match by_path.remove(&c.path) {
+            Some(l) => pairs.push((c, l)),
+            None => unmatched.push(c),
+        }
+    }
+    let mut by_folded: HashMap<String, File> = by_path
+        .into_values()
+        .map(|f| (f.path.to_lowercase(), f))
+        .collect();
+    let mut cloud_only = Vec::new();
+    for c in unmatched {
+        match by_folded.remove(&c.path.to_lowercase()) {
+            Some(l) => pairs.push((c, l)),
+            None => cloud_only.push(c),
+        }
+    }
+    (pairs, cloud_only, by_folded.into_values().collect())
+}
+/// Same size but a different time: only the contents can tell.
+fn needs_hash(cloud: &File, local: &File) -> bool {
+    cloud.size == local.size && cloud.time() != local.time()
+}
+/// `local_hashes` holds the files for which `needs_hash` was true.
+fn same(cloud: &File, local: &File, local_hashes: &HashMap<String, File>) -> bool {
+    // Google Docs have no size; rclone does not compare them either.
+    if cloud.size < 0 {
+        return true;
+    }
+    if cloud.size != local.size {
+        return false;
+    }
+    if !needs_hash(cloud, local) {
+        return true;
+    }
+    let hashes = local_hashes.get(&local.path).map(|f| &f.hashes);
+    // Without a common hash, equal sizes are the best evidence available.
+    cloud
+        .hashes
+        .iter()
+        .find_map(|(kind, hash)| Some(hash == hashes?.get(kind)?))
+        .unwrap_or(true)
+}
+fn classify(
+    pairs: &[(File, File)],
+    cloud_only: &[File],
+    local_only: &[File],
+    local_hashes: &HashMap<String, File>,
+) -> Drift {
+    let paths = |files: &[File]| files.iter().map(|f| f.path.clone()).collect();
+    let mut drift = Drift {
+        cloud_only: paths(cloud_only),
+        local_only: paths(local_only),
+        ..Default::default()
+    };
+    for (c, l) in pairs {
+        if same(c, l, local_hashes) {
+            continue;
+        }
+        let (list, newer, older) = match c.time().cmp(l.time()) {
+            std::cmp::Ordering::Greater => (&mut drift.cloud_newer, c, l),
+            std::cmp::Ordering::Less => (&mut drift.local_newer, l, c),
+            std::cmp::Ordering::Equal => {
+                drift.undated.push(l.path.clone());
+                continue;
+            }
+        };
+        list.push(format!("{} ({} vs {})", l.path, newer.date(), older.date()));
+    }
+    for list in [
+        &mut drift.cloud_newer,
+        &mut drift.local_newer,
+        &mut drift.undated,
+        &mut drift.cloud_only,
+        &mut drift.local_only,
+    ] {
+        list.sort();
+    }
+    drift
+}
+impl Drift {
+    fn count(&self) -> usize {
+        self.cloud_newer.len()
+            + self.local_newer.len()
+            + self.undated.len()
+            + self.cloud_only.len()
+            + self.local_only.len()
+    }
+    /// The bulk command that loses nothing, if there is one.
+    fn suggestion(&self, rcrsync_args: &str) -> String {
+        let cloud_ahead = !self.cloud_newer.is_empty() || !self.cloud_only.is_empty();
+        let local_ahead = !self.local_newer.is_empty() || !self.local_only.is_empty();
+        match (cloud_ahead, local_ahead, self.undated.is_empty()) {
+            (true, false, true) => format!("cloud is ahead: rcrsync copy {rcrsync_args}"),
+            (false, true, true) => format!("local is ahead: rcrsync override {rcrsync_args}"),
+            _ => "both sides changed: compare these files before any bulk rcrsync command".into(),
+        }
+    }
+    fn report(&self, remote: &str, rcrsync_args: &str, max_listed: usize) -> String {
+        let count = self.count();
+        let mut lines = vec![format!(
+            "{count} difference{} from {remote}",
+            if count == 1 { "" } else { "s" }
+        )];
+        // First, so a long file list can never cut it off.
+        lines.push(self.suggestion(rcrsync_args));
+        for (label, files) in [
+            ("cloud newer", &self.cloud_newer),
+            ("local newer", &self.local_newer),
+            ("contents differ", &self.undated),
+            ("cloud only", &self.cloud_only),
+            ("local only", &self.local_only),
+        ] {
+            if files.is_empty() {
+                continue;
+            }
+            lines.push(format!(
+                "{label} ({}): {}",
+                files.len(),
+                summarize(files, max_listed)
+            ));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Every file if they fit, else file counts per top-level folder, largest first.
+fn summarize(files: &[String], max_listed: usize) -> String {
+    if files.len() <= max_listed {
+        return files.join(", ");
+    }
+    let mut folders: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for file in files {
+        let key = file.split_once('/').map_or(file.as_str(), |(top, _)| top);
+        folders.entry(key).or_default().push(file);
+    }
+    let mut folders: Vec<_> = folders.into_iter().collect();
+    folders.sort_by_key(|(_, files)| std::cmp::Reverse(files.len()));
+    let mut shown: Vec<String> = folders
+        .iter()
+        .take(max_listed)
+        .map(|(top, files)| match files[..] {
+            [file] => file.to_string(),
+            _ => format!("{top}/ ({})", files.len()),
+        })
+        .collect();
+    let rest: usize = folders.iter().skip(max_listed).map(|(_, f)| f.len()).sum();
+    if rest > 0 {
+        shown.push(format!("and {rest} more"));
+    }
+    shown.join(", ")
+}
+
+impl CloudSync {
+    async fn list(&self, path: &str, args: &[&str]) -> Result<Vec<File>, ListError> {
+        let deadline = Duration::from_secs(self.list_timeout_seconds);
+        let mut command = tokio::process::Command::new(&self.rclone);
+        command
+            .arg("--config")
+            .arg(&self.rclone_config)
+            .args(["lsjson", "-R", "--files-only", "--no-mimetype"])
+            .args(["--retries", "1", "--low-level-retries", "3"])
+            .args(["--contimeout", "10s", "--timeout", "30s"])
+            .args(args)
+            .arg(path)
+            .env("TZ", "UTC")
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
+        let output = match tokio::time::timeout(deadline, command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(e)) => return Err(ListError::Other(format!("cannot run rclone: {e}"))),
+            Err(_) => {
+                return Err(ListError::Other(format!(
+                    "no answer within {} s",
+                    deadline.as_secs()
+                )))
+            }
+        };
+        if output.status.success() {
+            return serde_json::from_slice(&output.stdout)
+                .map_err(|e| ListError::Other(format!("unexpected rclone output: {e}")));
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        println!("rclone lsjson {path}: {}\n{}", output.status, stderr.trim());
+        let last = stderr.lines().last().unwrap_or("no error text");
+        // Drop rclone's "<date> <time> LEVEL : " prefix.
+        let last = match last.split_once(": ") {
+            Some((_, text)) if last.starts_with(|c: char| c.is_ascii_digit()) => text,
+            _ => last,
+        }
+        .to_string();
+        if AUTH_ERRORS.iter().any(|e| stderr.contains(e)) {
+            Err(ListError::Auth(last))
+        } else if output.status.code() == Some(NOT_FOUND) {
+            Err(ListError::NotFound)
+        } else {
+            Err(ListError::Other(last))
+        }
+    }
+    async fn list_local(&self, args: &[&str]) -> Result<Vec<File>> {
+        match self.list(&self.local.to_string_lossy(), args).await {
+            Ok(files) => Ok(files),
+            Err(ListError::NotFound) => bail!("{} does not exist", self.local.display()),
+            Err(ListError::Auth(e) | ListError::Other(e)) => {
+                bail!("cannot list {}: {e}", self.local.display())
+            }
+        }
+    }
+    async fn list_cloud(&self, args: &[&str]) -> Result<Vec<File>> {
+        let mut attempt = 1;
+        loop {
+            match self.list(&self.remote, args).await {
+                Ok(files) => return Ok(files),
+                Err(ListError::NotFound) => bail!("{} does not exist", self.remote),
+                Err(ListError::Auth(e)) => bail!("cannot log in to {}: {e}", self.remote),
+                Err(ListError::Other(e)) if attempt >= self.attempts => {
+                    return Err(Warning(format!(
+                        "could not compare with {} after {attempt} tries: {e}",
+                        self.remote
+                    ))
+                    .into())
+                }
+                Err(ListError::Other(_)) => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_secs(self.retry_seconds)).await;
+                }
+            }
+        }
+    }
+    /// Local files whose contents must be compared, with their hashes.
+    async fn hash_local(&self, pairs: &[(File, File)]) -> Result<HashMap<String, File>> {
+        let unsure: Vec<_> = pairs.iter().filter(|(c, l)| needs_hash(c, l)).collect();
+        let Some(kind) = unsure.iter().find_map(|(c, _)| c.hashes.keys().next()) else {
+            return Ok(HashMap::new());
+        };
+        let mut names = tempfile::NamedTempFile::new().context("creating a file list")?;
+        for (_, l) in &unsure {
+            writeln!(names, "{}", l.path)?;
+        }
+        names.flush()?;
+        let list = names.path().to_string_lossy();
+        let args = ["--hash", "--hash-type", kind, "--files-from-raw", &list];
+        let files = self.list_local(&args).await?;
+        Ok(files.into_iter().map(|f| (f.path.clone(), f)).collect())
+    }
+}
+
+#[async_trait]
+impl BitCheck for CloudSync {
+    fn remediation(&self) -> String {
+        let (args, remote) = (&self.rcrsync_args, &self.remote);
+        format!(
+            "{} and {remote} differ, or could not be compared.\n\
+             - Cloud ahead: `rcrsync copy {args}` (cloud to local; overwrites differing local files).\n\
+             - Local ahead: `rcrsync override {args}` (local to cloud; overwrites differing cloud files).\n\
+             - Both changed: settle each listed file first; either command would discard one side's edits.\n\
+             - \"Cloud only\" may also mean you deleted the local copy: `copy` brings it back.\n\
+             - Cannot log in: `rclone config reconnect {}:`.\n\
+             Recheck now with `bitctl run <this check> --wait`.",
+            self.local.display(),
+            remote.split(':').next().unwrap_or(remote),
+        )
+    }
+    async fn check(&self) -> Result<()> {
+        if self.attempts == 0 {
+            bail!("attempts must be positive");
+        }
+        if !self.local.is_dir() {
+            bail!("{} does not exist", self.local.display());
+        }
+        let excludes: Vec<String> = self
+            .excludes
+            .iter()
+            .map(|p| format!("--exclude={p}"))
+            .collect();
+        let local_args: Vec<&str> = excludes.iter().map(String::as_str).collect();
+        let tps_limit = self.tps_limit.to_string();
+        let mut cloud_args = local_args.clone();
+        cloud_args.push("--hash");
+        if self.tps_limit > 0.0 {
+            cloud_args.extend(["--tpslimit", &tps_limit]);
+        }
+        let cloud = self.list_cloud(&cloud_args).await?;
+        let local = self.list_local(&local_args).await?;
+        let (pairs, cloud_only, local_only) = pair(cloud, local);
+        let hashes = self.hash_local(&pairs).await?;
+        let drift = classify(&pairs, &cloud_only, &local_only, &hashes);
+        if drift.count() > 0 {
+            let report = drift.report(&self.remote, &self.rcrsync_args, self.max_listed);
+            return Err(Warning(report).into());
+        }
+        println!("{} files match {}", pairs.len(), self.remote);
+        Ok(())
+    }
+}
+#[tokio::main]
+async fn main() -> Result<()> {
+    bit_rs::plugin::run::<CloudSync>().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, size: i64, day: u32, hash: &str) -> File {
+        File {
+            path: path.into(),
+            size,
+            mod_time: format!("2026-12-{day:02}T10:00:00.000000000Z"),
+            hashes: match hash {
+                "" => BTreeMap::new(),
+                h => BTreeMap::from([("sha1".into(), h.into())]),
+            },
+        }
+    }
+    fn drift(cloud: Vec<File>, local: Vec<File>) -> Drift {
+        let hashes = local.iter().map(|f| (f.path.clone(), f.clone())).collect();
+        let (pairs, cloud_only, local_only) = pair(cloud, local);
+        classify(&pairs, &cloud_only, &local_only, &hashes)
+    }
+
+    #[test]
+    fn matching_files_are_not_drift() {
+        let cloud = vec![
+            file("same", 5, 1, "x"),
+            file("touched", 5, 1, "x"),
+            file("no-hash", 5, 1, ""),
+            file("Case.txt", 5, 1, "x"),
+            file("doc.docx", -1, 1, ""),
+        ];
+        let local = vec![
+            file("same", 5, 1, ""),
+            file("touched", 5, 9, "x"),
+            file("no-hash", 5, 9, "y"),
+            file("case.txt", 5, 1, ""),
+            file("doc.docx", 900, 2, "z"),
+        ];
+        assert_eq!(drift(cloud, local), Drift::default());
+    }
+
+    #[test]
+    fn drift_is_sorted_by_side() {
+        let d = drift(
+            vec![
+                file("b", 5, 20, "x"),
+                file("a", 6, 20, "x"),
+                file("old", 5, 1, "x"),
+                file("odd", 5, 1, "x"),
+                file("new", 5, 1, "x"),
+            ],
+            vec![
+                file("b", 5, 15, "y"),
+                file("a", 5, 15, "x"),
+                file("old", 5, 2, "y"),
+                file("odd", 6, 1, "x"),
+                file("mine", 5, 1, "x"),
+            ],
+        );
+        assert_eq!(
+            d.cloud_newer,
+            [
+                "a (2026-12-20 vs 2026-12-15)",
+                "b (2026-12-20 vs 2026-12-15)"
+            ]
+        );
+        assert_eq!(d.local_newer, ["old (2026-12-02 vs 2026-12-01)"]);
+        assert_eq!(d.undated, ["odd"]);
+        assert_eq!(
+            (&d.cloud_only[..], &d.local_only[..]),
+            (&["new".into()][..], &["mine".into()][..])
+        );
+        assert!(d.suggestion("secrets").starts_with("both sides changed"));
+    }
+
+    #[test]
+    fn suggests_only_commands_that_lose_nothing() {
+        let list = || vec!["f".to_string()];
+        let cloud = Drift {
+            cloud_newer: list(),
+            cloud_only: list(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cloud.suggestion("data 3D"),
+            "cloud is ahead: rcrsync copy data 3D"
+        );
+        let local = Drift {
+            local_only: list(),
+            ..Default::default()
+        };
+        assert_eq!(
+            local.suggestion("configs"),
+            "local is ahead: rcrsync override configs"
+        );
+        // copy would overwrite the newer local file, override the reverse.
+        let mixed = Drift {
+            cloud_only: list(),
+            local_newer: list(),
+            ..Default::default()
+        };
+        assert!(mixed.suggestion("x").starts_with("both"));
+        let undated = Drift {
+            undated: list(),
+            ..Default::default()
+        };
+        assert!(undated.suggestion("x").starts_with("both"));
+    }
+
+    #[test]
+    fn long_lists_are_totalled_by_folder() {
+        let files: Vec<String> = ["a/1", "b/1", "b/2", "b/c/3", "d/1", "d/2", "loose"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(summarize(&files, 7), files.join(", "));
+        assert_eq!(summarize(&files, 3), "b/ (3), d/ (2), a/1, and 1 more");
+    }
+
+    #[test]
+    fn long_lists_are_counted() {
+        let d = Drift {
+            cloud_only: (0..5).map(|i| format!("f{i}")).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            d.report("box:x", "x", 2),
+            "5 differences from box:x\ncloud is ahead: rcrsync copy x\ncloud only (5): f0, f1, and 3 more"
+        );
+    }
+}

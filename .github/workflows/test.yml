@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           repository: goromal/aapis
-          ref: 29f15b34c4c6ced31b047cc916b49f21cd73f34c
+          ref: 61ab322b899b57eefaa4fbb48b3ce203fc422634
           path: aapis
       - uses: dtolnay/rust-toolchain@stable
         with:

@@ -4,9 +4,9 @@ Rust machine built-in tests: continuous lightweight health checks and manually
 triggered regressions, monitored through a gRPC CLI and terminal UI.
 
 ```sh
-bitctl                       # live TUI (failed checks first): arrows, Enter, r, q
+bitctl                       # live TUI (failures, then warnings, first): arrows, Enter, r, q
 bitctl list --json           # machine-readable snapshot
-bitctl run --wait            # all configured regressions; nonzero on failure
+bitctl run --wait            # all configured regressions; nonzero on failure, not on warnings
 bitctl run internet --wait   # one explicit check
 journalctl -u bitd -f        # plugin stdout/stderr and run outcomes
 ```
@@ -59,10 +59,19 @@ misses: a scheduled run that does not pass keeps the previous result visible
 (the journal logs `miss k of N tolerated`) until N scheduled runs in a row have
 missed. An explicit `bitctl run` always reports its own result.
 
-Plugin ABI v2 is executable + stdin JSON + stdout logs + exit status. All
+Set `"statsd": "127.0.0.1:9000"` beside `listen` to send each health check's
+state every 15 s as the gauge `bitd_check_state` (0 passed, 1 warning, 2 failed
+or timed out) tagged with `check`.
+
+Plugin ABI v2 is executable + stdin JSON + stdout logs + exit status: 0 passes,
+3 warns, anything else fails. A plugin returns `plugin::Warning` as its error to
+warn: something needs attention but is not broken. A warning is a finished
+result, so `fail_after` never holds it back. The text of a warning or failure
+becomes `Check.detail` (4 KiB cap), which Nexus shows on the LAN, so never put
+secrets in it; plugins write it to the file named by `BIT_RESULT_FILE`. All
 plugins implement `plugin::BitCheck`, including `remediation()`: invoked with
 `--remediation` and the same stdin JSON, a plugin prints plain-text
-suggestions for when the check fails and exits 0 without checking anything.
+suggestions for when the check fails or warns and exits 0 without checking anything.
 bitd queries every plugin once at startup (5 s deadline, 4 KiB cap) and
 exposes the text as `Check.remediation`; a plugin that cannot answer just
 leaves it empty. bitctl shows it under the highlighted check, and
@@ -149,6 +158,17 @@ Initial plugins:
   `restore` newer than the last backup passes for `max_age_hours`, so a machine
   whose app data was just restored is not flagged before its first scheduled
   backup.
+* `cloud_sync`: requires `rclone`, `rclone_config`, `remote`, `local`, and
+  `rcrsync_args` (how rcrsync names the directory); takes rcrsync's `excludes`.
+  Warns when the two sides differ, naming up to `max_listed` (default 10) files
+  per category (cloud newer, local newer, contents differ, cloud only, local
+  only) and the rcrsync command that loses nothing, if there is one. It cannot
+  tell a file added on one side from one deleted on the other. Files compare by
+  size and time, then by hash when only the time differs. An unreachable remote
+  is a warning after `attempts` (default 3) tries `retry_seconds` (default 20)
+  apart; a failed login or missing directory is a failure. File names appear
+  in the check's detail. It only lists, but rclone may refresh its OAuth token,
+  so bitd's unit must be able to write the rclone config directory.
 * `cloud_quota`: requires `files`, the usage snapshots rcrsync writes after
   each transfer. Fails when a remote is above `max_used_percent` (default 90)
   or its snapshot is older than `max_age_hours` (default 72). It never runs

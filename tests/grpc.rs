@@ -19,6 +19,7 @@ async fn grpc_and_cli_round_trip() {
     let service = Service::new(
         Config {
             listen: address,
+            statsd: None,
             checks: vec![CheckConfig {
                 name: "hint".into(),
                 kind: Kind::Regression,

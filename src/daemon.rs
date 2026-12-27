@@ -94,6 +94,31 @@ impl Service {
             }
         }
     }
+    /// Reports health states to statsd until shutdown. Repeated on a timer, not
+    /// sent on change: receivers expire a gauge that goes quiet, and some checks
+    /// run only every half hour.
+    pub fn start_statsd(&self, address: std::net::SocketAddr) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            let socket = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+                Ok(socket) => socket,
+                Err(e) => return println!("statsd disabled: {e}"),
+            };
+            let mut timer = tokio::time::interval(STATSD_PERIOD);
+            let mut stop = service.shutdown.clone();
+            loop {
+                tokio::select! {
+                    _ = stop.changed() => break,
+                    _ = timer.tick() => {
+                        for line in service.snapshot().await.iter().filter_map(gauge) {
+                            // Lost samples are replaced by the next tick.
+                            let _ = socket.send_to(line.as_bytes(), address).await;
+                        }
+                    }
+                }
+            }
+        });
+    }
     /// Asks every plugin for its remediation text, concurrently. A plugin that
     /// cannot answer just leaves the field empty; checks run regardless.
     pub async fn load_remediation(&self) {
@@ -183,14 +208,16 @@ impl Service {
                 };
                 let mut entries = service.entries.lock().await;
                 let entry = entries.get_mut(&config.name).unwrap();
-                entry.misses = if state == State::Passed {
-                    0
-                } else {
+                // A warning is a completed check with a finding, not a miss.
+                let missed = !matches!(state, State::Passed | State::Warning);
+                entry.misses = if missed {
                     entry.misses.saturating_add(1)
+                } else {
+                    0
                 };
                 entry.status.running = false;
                 entry.status.progress.clear();
-                if scheduled && state != State::Passed && entry.misses < config.fail_after {
+                if scheduled && missed && entry.misses < config.fail_after {
                     println!(
                         "check={} state={state:?} {detail} (miss {} of {} tolerated)",
                         config.name, entry.misses, config.fail_after
@@ -252,6 +279,21 @@ impl Service {
     }
 }
 
+const STATSD_PERIOD: Duration = Duration::from_secs(15);
+/// A finished health check as a gauge: 0 passed, 1 warning, 2 failed.
+fn gauge(c: &Check) -> Option<String> {
+    if c.kind != proto::Kind::Health as i32 {
+        return None;
+    }
+    let level = match State::try_from(c.state).ok()? {
+        State::Passed => 0,
+        State::Warning => 1,
+        State::Failed | State::TimedOut => 2,
+        _ => return None,
+    };
+    Some(format!("bitd_check_state:{level}|g|#check:{}", c.name))
+}
+
 const RUNNING: &str = "running; see journalctl -u bitd";
 
 // Each check owns a process group so its helpers cannot outlive a timeout.
@@ -264,7 +306,20 @@ impl Drop for ProcessGroup {
     }
 }
 const REMEDIATION_TIMEOUT: Duration = Duration::from_secs(5);
-const REMEDIATION_MAX_BYTES: usize = 4096;
+const TEXT_MAX_BYTES: usize = 4096;
+/// Plugin-provided text, trimmed and cut to `TEXT_MAX_BYTES`.
+fn plugin_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).trim().to_string();
+    if text.len() > TEXT_MAX_BYTES {
+        let cut = (0..=TEXT_MAX_BYTES)
+            .rev()
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(0);
+        text.truncate(cut);
+        text.push('…');
+    }
+    text
+}
 async fn remediation(c: &CheckConfig) -> anyhow::Result<String> {
     use anyhow::Context;
     let mut child = Command::new(&c.command)
@@ -287,23 +342,32 @@ async fn remediation(c: &CheckConfig) -> anyhow::Result<String> {
     .await
     .context("timed out")??;
     anyhow::ensure!(output.status.success(), "{}", output.status);
-    let mut text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.len() > REMEDIATION_MAX_BYTES {
-        let cut = (0..=REMEDIATION_MAX_BYTES)
-            .rev()
-            .find(|&i| text.is_char_boundary(i))
-            .unwrap_or(0);
-        text.truncate(cut);
-        text.push('…');
+    Ok(plugin_text(&output.stdout))
+}
+/// What the plugin wrote to its result file, else its exit status.
+fn result_detail(file: &tempfile::NamedTempFile, status: std::process::ExitStatus) -> String {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    // Reopened by path in case the plugin replaced the file.
+    if let Ok(f) = std::fs::File::open(file.path()) {
+        let _ = f.take(2 * TEXT_MAX_BYTES as u64).read_to_end(&mut bytes);
     }
-    Ok(text)
+    match plugin_text(&bytes) {
+        text if text.is_empty() => format!("{status}; see journalctl -u bitd"),
+        text => text,
+    }
 }
 async fn execute(c: &CheckConfig, mut stop: watch::Receiver<bool>) -> (State, String) {
     if *stop.borrow() {
         return (State::Failed, "daemon stopped".into());
     }
     println!("check={} starting", c.name);
+    let result_file = match tempfile::NamedTempFile::new() {
+        Ok(file) => file,
+        Err(e) => return (State::Failed, format!("cannot create a result file: {e}")),
+    };
     let mut child = match Command::new(&c.command)
+        .env(crate::plugin::RESULT_FILE_ENV, result_file.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -326,7 +390,14 @@ async fn execute(c: &CheckConfig, mut stop: watch::Receiver<bool>) -> (State, St
         _ = stop.changed() => (State::Failed, "daemon stopped".into()),
         result = tokio::time::timeout(Duration::from_millis(c.timeout_ms), work) => match result {
             Ok(Ok(status)) if status.success() => (State::Passed, "passed".into()),
-            Ok(Ok(status)) => (State::Failed, format!("{status}; see journalctl -u bitd")),
+            Ok(Ok(status)) => {
+                let state = if status.code() == Some(crate::plugin::WARNING_EXIT_CODE) {
+                    State::Warning
+                } else {
+                    State::Failed
+                };
+                (state, result_detail(&result_file, status))
+            }
             Ok(Err(e)) => (State::Failed, format!("plugin I/O error: {e}")),
             Err(_) => (State::TimedOut, format!("exceeded {} ms", c.timeout_ms)),
         }

@@ -2,6 +2,7 @@ mod common;
 use bit_rs::{
     config::{CheckConfig, Config, Kind},
     daemon::Service,
+    plugin::RESULT_FILE_ENV,
     proto::State,
 };
 use std::time::Duration;
@@ -32,6 +33,7 @@ async fn parallel_outcomes_and_atomic_rejection() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
+        statsd: None,
         checks: vec![
             check(dir.path(), "pass", "sleep 0.2; exit 0", 2000),
             check(dir.path(), "fail", "exit 7", 2000),
@@ -92,6 +94,7 @@ async fn rerun_keeps_last_result_until_it_finishes() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![check(dir.path(), "flip", &body, 2000)],
         },
         rx,
@@ -138,6 +141,7 @@ async fn exclusive_regressions_run_alone_and_health_keeps_going() {
     health.rate_hz = Some(0.001);
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
+        statsd: None,
         checks: vec![a, b, c, d, health],
     };
     config.validate().unwrap();
@@ -186,6 +190,7 @@ async fn shutdown_fails_queued_regressions() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![a, b],
         },
         rx,
@@ -217,6 +222,7 @@ async fn health_schedule_never_overlaps_and_regressions_stay_idle() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![health, check(dir.path(), "regression", "exit 0", 1000)],
         },
         rx,
@@ -248,6 +254,7 @@ async fn scheduled_misses_report_only_after_fail_after_in_a_row() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![health],
         },
         rx,
@@ -282,6 +289,7 @@ async fn scheduled_misses_report_only_after_fail_after_in_a_row() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![health],
         },
         rx,
@@ -302,6 +310,7 @@ async fn shutdown_and_timeout_kill_helpers() {
         let service = Service::new(
             Config {
                 listen: "127.0.0.1:0".parse().unwrap(),
+                statsd: None,
                 checks: vec![check(
                     dir.path(),
                     "child",
@@ -326,6 +335,7 @@ fn reject_invalid_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
+        statsd: None,
         checks: vec![check(dir.path(), "test", "exit 0", 1000)],
     };
     config.validate().unwrap();
@@ -379,6 +389,7 @@ async fn remediation_is_queried_without_running_checks() {
     let service = Service::new(
         Config {
             listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
             checks: vec![answers, broken, silent],
         },
         rx,
@@ -400,4 +411,63 @@ async fn remediation_is_queried_without_running_checks() {
         .iter()
         .all(|c| c.state == State::Idle as i32 && c.run_id == 0));
     assert!(!dir.path().join("ran").exists());
+}
+#[tokio::test]
+async fn warnings_and_details_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = format!("cat >/dev/null; printf '%05000d' 0 > \"${RESULT_FILE_ENV}\"; exit 1");
+    let mut warns = check(
+        dir.path(),
+        "warns",
+        &format!("cat >/dev/null; printf 'two files\\nbehind\\n' > \"${RESULT_FILE_ENV}\"; exit 3"),
+        2000,
+    );
+    // A warning is a finished check, so fail_after never holds it back.
+    warns.kind = Kind::Health;
+    warns.rate_hz = Some(0.001);
+    warns.fail_after = 5;
+    let (stop, rx) = watch::channel(false);
+    let service = Service::new(
+        Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            statsd: None,
+            checks: vec![
+                check(dir.path(), "fails", "cat >/dev/null; exit 7", 2000),
+                check(dir.path(), "long", &long, 2000),
+                warns,
+            ],
+        },
+        rx,
+    );
+    // Gauges: health checks only, and only once they have a result.
+    let statsd = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    service.launch(vec![]).await.unwrap();
+    service.start_health().await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while service
+            .snapshot()
+            .await
+            .iter()
+            .any(|c| c.finished_unix_ms == 0)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    service.start_statsd(statsd.local_addr().unwrap());
+    let mut buffer = [0; 256];
+    let size = tokio::time::timeout(Duration::from_secs(5), statsd.recv(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buffer[..size], b"bitd_check_state:1|g|#check:warns");
+    stop.send(true).unwrap();
+    let checks = settled(&service).await;
+    assert_eq!(checks[0].state, State::Failed as i32);
+    assert_eq!(checks[0].detail, "exit status: 7; see journalctl -u bitd");
+    assert_eq!(checks[1].state, State::Failed as i32);
+    assert_eq!(checks[1].detail.chars().count(), 4097);
+    assert_eq!(checks[2].state, State::Warning as i32);
+    assert_eq!(checks[2].detail, "two files\nbehind");
 }

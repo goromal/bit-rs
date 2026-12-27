@@ -63,6 +63,55 @@ fn ignored_below(paths: &[PathBuf], local: &Path) -> Option<Vec<String>> {
     let below = paths.iter().filter_map(|p| p.strip_prefix(local).ok());
     Some(below.map(|p| p.to_string_lossy().into_owned()).collect())
 }
+/// Folders of the other machines' ignore lists, when the lists live inside
+/// `local` as `<folder>/<machine>/<file>`. Each machine pushes only its own
+/// folder and reads no other, so the rest are out of date by design.
+struct OtherLists {
+    folder: String,
+    own: String,
+}
+impl OtherLists {
+    fn new(file: &Path, local: &Path) -> Option<Self> {
+        let relative = file.strip_prefix(local).ok()?.to_str()?;
+        let [folder, machine, _] = relative.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        Some(Self {
+            folder: format!("{folder}/"),
+            own: format!("{folder}/{machine}/"),
+        })
+    }
+    fn contains(&self, path: &str) -> bool {
+        path.starts_with(&self.folder) && !path.starts_with(&self.own)
+    }
+    /// Takes the other machines' files out of both listings and returns the
+    /// machine folders that differ, which a bulk command would still transfer.
+    fn take(&self, cloud: &mut Vec<File>, local: &mut Vec<File>) -> Vec<String> {
+        let split = |files: &mut Vec<File>| -> HashMap<String, File> {
+            files
+                .extract_if(.., |f| self.contains(&f.path))
+                .map(|f| (f.path.clone(), f))
+                .collect()
+        };
+        let (cloud, local) = (split(cloud), split(local));
+        let mut differing: Vec<String> = cloud
+            .keys()
+            .chain(local.keys())
+            .filter(|path| match (cloud.get(*path), local.get(*path)) {
+                (Some(c), Some(l)) => c.size != l.size || c.time() != l.time(),
+                _ => true,
+            })
+            .map(|path| {
+                path.rsplit_once('/')
+                    .map_or(path.as_str(), |(dir, _)| dir)
+                    .into()
+            })
+            .collect();
+        differing.sort();
+        differing.dedup();
+        differing
+    }
+}
 /// rclone filters for exactly `path`, whether it is a file or a directory.
 fn exclude_path(path: &str) -> [String; 2] {
     let mut pattern = String::from("/");
@@ -430,7 +479,7 @@ impl BitCheck for CloudSync {
         if !self.local.is_dir() {
             bail!("{} does not exist", self.local.display());
         }
-        let ignored = match &self.ignore {
+        let mut ignored = match &self.ignore {
             Some(ignore) => match ignored_below(&ignore::read(&ignore.file)?, &ignore.local) {
                 Some(ignored) => ignored,
                 None => {
@@ -453,8 +502,12 @@ impl BitCheck for CloudSync {
         if self.tps_limit > 0.0 {
             cloud_args.extend(["--tpslimit", &tps_limit]);
         }
-        let cloud = self.list_cloud(&cloud_args).await?;
-        let local = self.list_local(&local_args).await?;
+        let mut cloud = self.list_cloud(&cloud_args).await?;
+        let mut local = self.list_local(&local_args).await?;
+        let others = self.ignore.as_ref();
+        if let Some(others) = others.and_then(|i| OtherLists::new(&i.file, &self.local)) {
+            ignored.extend(others.take(&mut cloud, &mut local));
+        }
         let (pairs, cloud_only, local_only) = pair(cloud, local);
         let hashes = self.hash_local(&pairs).await?;
         let drift = classify(&pairs, &cloud_only, &local_only, &hashes);
@@ -605,6 +658,33 @@ mod tests {
             exclude_path("a [1]/*"),
             [r"--exclude=/a \[1\]/\*", r"--exclude=/a \[1\]/\*/**"]
         );
+    }
+
+    #[test]
+    fn other_machines_lists_are_left_out() {
+        let new = |file: &str| OtherLists::new(Path::new(file), Path::new("/h/configs"));
+        assert!(new("/h/elsewhere/dell/ignore.txt").is_none());
+        assert!(new("/h/configs/ignore.txt").is_none());
+        let others = new("/h/configs/lists/dell/ignore.txt").unwrap();
+        let mut cloud = vec![
+            file("a", 5, 1, ""),
+            file("lists/dell/ignore.txt", 5, 1, ""),
+            file("lists/ats/ignore.txt", 5, 9, ""),
+            file("lists/orin/ignore.txt", 5, 1, ""),
+            file("lists-old/x", 5, 1, ""),
+        ];
+        let mut local = vec![
+            file("lists/ats/ignore.txt", 5, 1, ""),
+            file("lists/orin/ignore.txt", 5, 1, ""),
+            file("lists/gone/ignore.txt", 5, 1, ""),
+        ];
+        assert_eq!(
+            others.take(&mut cloud, &mut local),
+            ["lists/ats", "lists/gone"]
+        );
+        let paths: Vec<_> = cloud.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a", "lists/dell/ignore.txt", "lists-old/x"]);
+        assert!(local.is_empty());
     }
 
     #[test]

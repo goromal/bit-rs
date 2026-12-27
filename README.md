@@ -172,7 +172,9 @@ Initial plugins:
   and `list_timeout_seconds` (default 75) suit large directories on a remote
   that rejects bursts, such as Box. `ignore` (`file`, and `local` relative to
   the home directory) leaves out paths on the same list as `home_coverage`'s
-  `ignore_file`; the suggested command then names the ignored paths it would also transfer.
+  `ignore_file`; the suggested command then names the ignored paths it would
+  also transfer. Lists kept inside `local` as `<folder>/<machine>/<file>` are
+  compared only for this machine.
 * `home_coverage`: requires `home` and `covered` (synced directories relative to
   it); takes paths to `ignore`, and an `ignore_file` listing more, one per line,
   that is read on every check. Warns about files outside all of these, totalled

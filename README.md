@@ -166,7 +166,9 @@ Initial plugins:
   tell a file added on one side from one deleted on the other. Files compare by
   size and time, then by hash when only the time differs. An unreachable remote
   is a warning after `attempts` (default 3) tries `retry_seconds` (default 20)
-  apart; a failed login or missing directory is a failure. File names appear
+  apart; a failed login or missing directory is a failure. Box reports an
+  expired login as a temporary overload, so when it does and the saved token was
+  last renewed over 60 days ago, the warning says to reconnect. File names appear
   in the check's detail. It only lists, but rclone may refresh its OAuth token,
   so bitd's unit must be able to write the rclone config directory. `tps_limit`
   and `list_timeout_seconds` (default 75) suit large directories on a remote

@@ -1,10 +1,11 @@
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use bit_rs::ignore;
 use bit_rs::plugin::{BitCheck, Warning};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -27,6 +28,9 @@ struct CloudSync {
     /// rclone `--exclude` patterns, as rcrsync applies them.
     #[serde(default)]
     excludes: Vec<String>,
+    /// Machine-wide list of paths to leave out; see `bit_rs::ignore`. Unlike
+    /// `excludes`, rcrsync still transfers these.
+    ignore: Option<Ignore>,
     /// Entries shown per category. Longer lists are totalled by top-level folder.
     #[serde(default = "max_listed")]
     max_listed: usize,
@@ -42,6 +46,36 @@ struct CloudSync {
     /// folder per request and rejects bursts, which would also hit backups.
     #[serde(default)]
     tps_limit: f64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ignore {
+    file: PathBuf,
+    /// `local` relative to the home directory, as the list's paths are.
+    local: PathBuf,
+}
+/// The ignored paths inside `local`, relative to it; `None` when all of it is
+/// ignored.
+fn ignored_below(paths: &[PathBuf], local: &Path) -> Option<Vec<String>> {
+    if paths.iter().any(|p| local.starts_with(p)) {
+        return None;
+    }
+    let below = paths.iter().filter_map(|p| p.strip_prefix(local).ok());
+    Some(below.map(|p| p.to_string_lossy().into_owned()).collect())
+}
+/// rclone filters for exactly `path`, whether it is a file or a directory.
+fn exclude_path(path: &str) -> [String; 2] {
+    let mut pattern = String::from("/");
+    for c in path.chars() {
+        if "\\*?[]{}".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    [
+        format!("--exclude={pattern}"),
+        format!("--exclude={pattern}/**"),
+    ]
 }
 fn list_timeout_seconds() -> u64 {
     75
@@ -196,24 +230,41 @@ impl Drift {
             + self.cloud_only.len()
             + self.local_only.len()
     }
-    /// The bulk command that loses nothing, if there is one.
-    fn suggestion(&self, rcrsync_args: &str) -> String {
+    /// The bulk command that loses nothing, if there is one. rcrsync does not
+    /// know about `ignored` paths, so nothing is known to be safe with them.
+    fn suggestion(&self, rcrsync_args: &str, ignored: &[String]) -> String {
         let cloud_ahead = !self.cloud_newer.is_empty() || !self.cloud_only.is_empty();
         let local_ahead = !self.local_newer.is_empty() || !self.local_only.is_empty();
-        match (cloud_ahead, local_ahead, self.undated.is_empty()) {
-            (true, false, true) => format!("cloud is ahead: rcrsync copy {rcrsync_args}"),
-            (false, true, true) => format!("local is ahead: rcrsync override {rcrsync_args}"),
-            _ => "both sides changed: compare these files before any bulk rcrsync command".into(),
+        let (side, command) = match (cloud_ahead, local_ahead, self.undated.is_empty()) {
+            (true, false, true) => ("cloud", "copy"),
+            (false, true, true) => ("local", "override"),
+            _ => {
+                return "both sides changed: compare these files before any bulk rcrsync command"
+                    .into()
+            }
+        };
+        if ignored.is_empty() {
+            return format!("{side} is ahead: rcrsync {command} {rcrsync_args}");
         }
+        format!(
+            "{side} is ahead, but rcrsync {command} {rcrsync_args} would also transfer ignored paths: {}",
+            ignored.join(", ")
+        )
     }
-    fn report(&self, remote: &str, rcrsync_args: &str, max_listed: usize) -> String {
+    fn report(
+        &self,
+        remote: &str,
+        rcrsync_args: &str,
+        ignored: &[String],
+        max_listed: usize,
+    ) -> String {
         let count = self.count();
         let mut lines = vec![format!(
             "{count} difference{} from {remote}",
             if count == 1 { "" } else { "s" }
         )];
         // First, so a long file list can never cut it off.
-        lines.push(self.suggestion(rcrsync_args));
+        lines.push(self.suggestion(rcrsync_args, ignored));
         for (label, files) in [
             ("cloud newer", &self.cloud_newer),
             ("local newer", &self.local_newer),
@@ -365,6 +416,7 @@ impl BitCheck for CloudSync {
              - Local ahead: `rcrsync override {args}` (local to cloud; overwrites differing cloud files).\n\
              - Both changed: settle each listed file first; either command would discard one side's edits.\n\
              - \"Cloud only\" may also mean you deleted the local copy: `copy` brings it back.\n\
+             - Meant to differ: add the path to the ignore list in RCRSync UI.\n\
              - Cannot log in: `rclone config reconnect {}:`.\n\
              Recheck now with `bitctl run <this check> --wait`.",
             self.local.display(),
@@ -378,10 +430,21 @@ impl BitCheck for CloudSync {
         if !self.local.is_dir() {
             bail!("{} does not exist", self.local.display());
         }
+        let ignored = match &self.ignore {
+            Some(ignore) => match ignored_below(&ignore::read(&ignore.file)?, &ignore.local) {
+                Some(ignored) => ignored,
+                None => {
+                    println!("{} is on the ignore list", self.local.display());
+                    return Ok(());
+                }
+            },
+            None => Vec::new(),
+        };
         let excludes: Vec<String> = self
             .excludes
             .iter()
             .map(|p| format!("--exclude={p}"))
+            .chain(ignored.iter().flat_map(|p| exclude_path(p)))
             .collect();
         let local_args: Vec<&str> = excludes.iter().map(String::as_str).collect();
         let tps_limit = self.tps_limit.to_string();
@@ -396,7 +459,7 @@ impl BitCheck for CloudSync {
         let hashes = self.hash_local(&pairs).await?;
         let drift = classify(&pairs, &cloud_only, &local_only, &hashes);
         if drift.count() > 0 {
-            let report = drift.report(&self.remote, &self.rcrsync_args, self.max_listed);
+            let report = drift.report(&self.remote, &self.rcrsync_args, &ignored, self.max_listed);
             return Err(Warning(report).into());
         }
         println!("{} files match {}", pairs.len(), self.remote);
@@ -479,7 +542,9 @@ mod tests {
             (&d.cloud_only[..], &d.local_only[..]),
             (&["new".into()][..], &["mine".into()][..])
         );
-        assert!(d.suggestion("secrets").starts_with("both sides changed"));
+        assert!(d
+            .suggestion("secrets", &[])
+            .starts_with("both sides changed"));
     }
 
     #[test]
@@ -491,7 +556,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            cloud.suggestion("data 3D"),
+            cloud.suggestion("data 3D", &[]),
             "cloud is ahead: rcrsync copy data 3D"
         );
         let local = Drift {
@@ -499,7 +564,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            local.suggestion("configs"),
+            local.suggestion("configs", &[]),
             "local is ahead: rcrsync override configs"
         );
         // copy would overwrite the newer local file, override the reverse.
@@ -508,12 +573,38 @@ mod tests {
             local_newer: list(),
             ..Default::default()
         };
-        assert!(mixed.suggestion("x").starts_with("both"));
+        assert!(mixed.suggestion("x", &[]).starts_with("both"));
         let undated = Drift {
             undated: list(),
             ..Default::default()
         };
-        assert!(undated.suggestion("x").starts_with("both"));
+        assert!(undated.suggestion("x", &[]).starts_with("both"));
+    }
+
+    #[test]
+    fn suggestion_names_ignored_paths_it_would_overwrite() {
+        let d = Drift {
+            cloud_only: vec!["f".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            d.suggestion("secrets", &["google".into()]),
+            "cloud is ahead, but rcrsync copy secrets would also transfer ignored paths: google"
+        );
+    }
+
+    #[test]
+    fn ignored_paths_are_taken_relative_to_the_directory() {
+        let list = ["secrets/google", "secrets-old", "data/ui", "comfyui"].map(PathBuf::from);
+        let below = |local: &str| ignored_below(&list, Path::new(local));
+        assert_eq!(below("secrets"), Some(vec!["google".into()]));
+        assert_eq!(below("configs"), Some(vec![]));
+        assert_eq!(below("data/ui"), None);
+        assert_eq!(below("data/ui/x"), None);
+        assert_eq!(
+            exclude_path("a [1]/*"),
+            [r"--exclude=/a \[1\]/\*", r"--exclude=/a \[1\]/\*/**"]
+        );
     }
 
     #[test]
@@ -532,7 +623,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            d.report("box:x", "x", 2),
+            d.report("box:x", "x", &[], 2),
             "5 differences from box:x\ncloud is ahead: rcrsync copy x\ncloud only (5): f0, f1, and 3 more"
         );
     }
